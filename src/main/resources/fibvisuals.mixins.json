@@ -6,6 +6,8 @@
   "refmap": "fibvisuals.refmap.json",
   "mixins": [],
   "client": [
+    "LoadingOverlayAccessor",
+    "MinecraftOverlayMixin",
     "ScreenDirtBackgroundMixin"
   ],
   "injectors": {
