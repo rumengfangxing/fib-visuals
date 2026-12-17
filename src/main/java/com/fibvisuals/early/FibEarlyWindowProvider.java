@@ -30,12 +30,15 @@ import static org.lwjgl.opengl.GL32C.*;
 
 /**
  * Forge 1.20.1 ImmediateWindowProvider for Stage 1 startup experience.
- * Zero net.minecraft.* dependencies — safe to load before @Mod initialization.
+ * Packaged in fibvisuals-early-*.jar (MC-BOOTSTRAP layer) so the main fibvisuals-*.jar
+ * loads cleanly into the GAME layer with @Mod, Mixins, and resources intact.
  *
- * Threading model (Ixeris & Windows WGL safe):
- * - main thread: creates GLFW window, handles glfwPollEvents() in periodicTick().
- * - fibvisuals-early-render thread: owns OpenGL context during startup for smooth ~45 FPS animation,
- *   disposes all early GL resources, then releases context (glfwMakeContextCurrent(0L)).
+ * Threading model (Win32 HWND, Ixeris, macOS & Linux safe):
+ * - main thread: owns GLFW HWND lifecycle and calls glfwPollEvents() in periodicTick().
+ *   (Never create HWND on a temporary thread: Win32 destroys an HWND when its creator thread exits,
+ *   and Ixeris relies on main-thread window ownership for post-handoff input events.)
+ * - fibvisuals-early-render thread: owns OpenGL context for smooth VSync animation during startup,
+ *   disposes early GL resources, then releases context (glfwMakeContextCurrent(0L)).
  * - Render thread (handoff): safely calls glfwMakeContextCurrent(window) + GL.createCapabilities().
  */
 public class FibEarlyWindowProvider implements ImmediateWindowProvider {
@@ -51,8 +54,8 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
     private final CountDownLatch renderReleasedLatch = new CountDownLatch(1);
     private final long startNanos = System.nanoTime();
 
-    private long window;
-    private String glVersion = "3.2";
+    private volatile long window;
+    private volatile String glVersion = "3.2";
     private Thread renderThread;
     private volatile boolean workerContextInitialized = false;
     private volatile String cachedStatusText = "INITIALIZING MOD LOADER";
@@ -70,7 +73,6 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
     private EarlyTextAtlas atlasLarge;
     private EarlyTextAtlas atlasSmall;
 
-    // Reusable off-heap buffers (zero per-frame GC / allocation churn)
     private FloatBuffer fullQuadBuf;
     private FloatBuffer glyphVertsBuf;
     private FloatBuffer barVertsBuf;
@@ -128,16 +130,15 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
             fbHeightRef.set(Math.max(1, h));
         });
 
-        // Paint the first frame on main thread, then IMMEDIATELY release context for worker thread / handoff.
+        // Paint first frame on main thread, then release context immediately for the VSync render thread
         glfwMakeContextCurrent(window);
-        glfwSwapInterval(0);
         GL.createCapabilities();
+        glfwSwapInterval(0);
         updateFramebufferDimensions();
         initGlResources();
         animator.reset();
         glfwShowWindow(window);
         renderFrame();
-        // Release WGL/GL context from main thread so the render worker and Render thread can acquire it cleanly
         glfwMakeContextCurrent(0L);
 
         renderThread = new Thread(this::renderLoop, "fibvisuals-early-render");
@@ -145,23 +146,8 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
         renderThread.setPriority(Math.min(Thread.MAX_PRIORITY, Thread.NORM_PRIORITY + 1));
         renderThread.start();
 
-        LOGGER.info("Initialized fibvisuals early window (OpenGL {}) with async render thread", glVersion);
+        LOGGER.info("Initialized fibvisuals early window (OpenGL {}) with async VSync render thread", glVersion);
         return this::periodicTick;
-    }
-
-    @Override
-    public void periodicTick() {
-        if (handoffRequested.get() || window == 0L) {
-            return;
-        }
-        // Keep GLFW event pumping and FML status polling strictly on the main thread; zero GL calls here.
-        glfwPollEvents();
-        updateFramebufferDimensions();
-        long now = System.nanoTime();
-        if (now - lastStatusPollNanos > 125_000_000L) {
-            lastStatusPollNanos = now;
-            cachedStatusText = readSafeStartupMessage();
-        }
     }
 
     private void renderLoop() {
@@ -179,7 +165,7 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
             while (!handoffRequested.get()) {
                 long frameStart = System.nanoTime();
                 renderFrame();
-                // Safety fallback if GPU driver ignores glfwSwapInterval(1) (prevents 100% CPU spin)
+                // Safety fallback if GPU driver ignores VSync (prevents 100% CPU spin)
                 long elapsedMs = (System.nanoTime() - frameStart) / 1_000_000L;
                 if (elapsedMs < 4L) {
                     try {
@@ -208,6 +194,20 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
     }
 
     @Override
+    public void periodicTick() {
+        if (handoffRequested.get() || window == 0L) {
+            return;
+        }
+        glfwPollEvents();
+        updateFramebufferDimensions();
+        long now = System.nanoTime();
+        if (now - lastStatusPollNanos > 125_000_000L) {
+            lastStatusPollNanos = now;
+            cachedStatusText = readSafeStartupMessage();
+        }
+    }
+
+    @Override
     public void updateFramebufferSize(IntConsumer width, IntConsumer height) {
         updateFramebufferDimensions();
         width.accept(fbWidthRef.get());
@@ -230,7 +230,6 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
             renderThread = null;
         }
 
-        // Acquire context on the calling thread (Render thread under Ixeris) BEFORE any GL cleanup
         glfwMakeContextCurrent(window);
         GL.createCapabilities();
 
@@ -284,7 +283,7 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
             } catch (Throwable t) {
                 LOGGER.warn("Falling back to vanilla LoadingOverlay because FibLoadingOverlay could not be created: {}", t.toString());
                 try {
-                    ClassLoader loader = gameLayer != null ? gameLayer.findLoader("minecraft") : getClass().getClassLoader();
+                    ClassLoader loader = gameLayer != null ? gameLayer.findLoader("minecraft") : Thread.currentThread().getContextClassLoader();
                     Class<?> vanilla = Class.forName("net.minecraft.client.gui.screens.LoadingOverlay", true, loader);
                     Constructor<?> ctor = vanilla.getConstructor(
                             Class.forName("net.minecraft.client.Minecraft", false, loader),
@@ -349,12 +348,10 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
                     float vig = 1.0 - dot(d, d) * 0.95;
                     base *= clamp(vig, 0.45, 1.0);
 
-                    // Animated film grain at ~24fps
                     float tFrame = floor(uTime * 24.0);
                     float grain = hash(gl_FragCoord.xy + vec2(tFrame * 17.3, tFrame * 9.1));
                     base += (grain - 0.5) * 0.038;
 
-                    // Occasional bright film dust speck
                     vec2 cell = floor(uv * vec2(48.0, 27.0) + vec2(tFrame * 0.37, 0.0));
                     float speckChance = hash(cell + tFrame * 1.13);
                     if (speckChance > 0.9965) {
@@ -364,7 +361,6 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
                         base += vec3(0.55, 0.50, 0.48) * dust;
                     }
 
-                    // Faint vertical film scratch
                     float scratchX = hash(vec2(tFrame * 0.25, 3.7));
                     if (scratchX > 0.72) {
                         float lineDist = abs(uv.x - fract(scratchX * 13.7));
@@ -372,7 +368,6 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
                         base += vec3(scratch);
                     }
 
-                    // Subtle crimson bloom breathing
                     float pulse = 0.018 * (0.5 + 0.5 * sin(uTime * 1.2));
                     base += vec3(pulse, 0.0, 0.003) * exp(-dot(d, d) * 5.0);
 
@@ -454,16 +449,13 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
         glClearColor(0.048f, 0.036f, 0.044f, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT);
 
-        // 1. Film-grain animated background
         glDisable(GL_BLEND);
         glUseProgram(bgProgram);
         glUniform1f(bgUniformTime, timeSec);
         glUniform2f(bgUniformRes, fbWidth, fbHeight);
-
         glBindVertexArray(bgVao);
         glDrawArrays(GL_TRIANGLES, 0, 6);
 
-        // 2. Scramble/Decrypt center typography + hairline progress bar
         glEnable(GL_BLEND);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         glUseProgram(uiProgram);
@@ -479,7 +471,6 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
                 EarlyTextAtlas.Glyph g = atlasLarge.glyph(frames.get(i).ch());
                 rawTotalW += g.advance() + rawTracking;
             }
-            // Auto-fit long sentences/titles cleanly within 86% of framebuffer width
             float maxLineW = fbWidth * 0.86f;
             float fitScale = rawTotalW * scale > maxLineW ? (maxLineW / Math.max(1f, rawTotalW)) : scale;
             float tracking = rawTracking * fitScale;
@@ -529,7 +520,6 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
             drawUiBatch(glyphVertsBuf, len * 6);
         }
 
-        // Smooth delta-time driven hairline crimson progress bar
         float target = Math.min(0.95f, 1.0f - (float) Math.exp(-timeSec * 0.08f));
         smoothProgress += (target - smoothProgress) * Math.min(1.0f, dt * 3.0f);
         float barH = 2.5f;
@@ -567,7 +557,6 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
     private void drawUiBatch(FloatBuffer verts, int vertexCount) {
         glBindVertexArray(uiVao);
         glBindBuffer(GL_ARRAY_BUFFER, uiVbo);
-        // Buffer orphaning prevents implicit GPU pipeline stalls between back-to-back UI batches
         glBufferData(GL_ARRAY_BUFFER, verts.remaining() * (long) Float.BYTES, GL_STREAM_DRAW);
         glBufferSubData(GL_ARRAY_BUFFER, 0L, verts);
         int stride = 8 * Float.BYTES;
@@ -589,7 +578,7 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
 
         buf.put(x).put(y).put(u0).put(v0).put(r).put(g).put(b).put(a);
         buf.put(x + w).put(y + h).put(u1).put(v1).put(r).put(g).put(b).put(a);
-        buf.put(x).put(y + h).put(u0).put(v1).put(r).put(g).put(b).put(a);
+        buf.put(x + w).put(y + h).put(u0).put(v1).put(r).put(g).put(b).put(a);
     }
 
     private void disposeGlResources() {

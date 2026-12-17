@@ -87,9 +87,32 @@ mixin {
 }
 
 jar {
+    exclude 'com/fibvisuals/early/**'
+    exclude 'META-INF/services/net.minecraftforge.fml.loading.ImmediateWindowProvider'
     manifest.attributes([
             'MixinConfigs': "${mod_id}.mixins.json"
     ])
+}
+
+tasks.register('earlyJar', Jar) {
+    archiveBaseName = "${mod_id}-early"
+    archiveVersion = "${mod_version}"
+    from(sourceSets.main.output) {
+        include 'com/fibvisuals/early/**'
+        include 'META-INF/services/net.minecraftforge.fml.loading.ImmediateWindowProvider'
+    }
+    manifest.attributes([
+            'FMLModType': 'LIBRARY',
+            'Automatic-Module-Name': 'fibvisuals.early',
+            'Specification-Title': "${mod_id}-early",
+            'Specification-Version': '1',
+            'Implementation-Title': "${mod_id}-early",
+            'Implementation-Version': "${mod_version}"
+    ])
+}
+
+tasks.named('build').configure {
+    dependsOn tasks.named('earlyJar')
 }
 
 tasks.withType(ProcessResources).configureEach {
