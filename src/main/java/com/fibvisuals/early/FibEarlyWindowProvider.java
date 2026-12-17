@@ -270,7 +270,7 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
     public <T> Supplier<T> loadingOverlay(Supplier<?> mc, Supplier<?> ri, Consumer<Optional<Throwable>> ex, boolean fade) {
         return () -> {
             try {
-                ClassLoader loader = gameLayer != null ? gameLayer.findLoader("fibvisuals") : getClass().getClassLoader();
+                ClassLoader loader = gameLayer != null ? gameLayer.findLoader("fibvisuals") : Thread.currentThread().getContextClassLoader();
                 Class<?> overlayClass = Class.forName("com.fibvisuals.loading.FibLoadingOverlay", true, loader);
                 Constructor<?> ctor = overlayClass.getConstructor(
                         Class.forName("net.minecraft.client.Minecraft", false, loader),
