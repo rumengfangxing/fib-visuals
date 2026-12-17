@@ -21,6 +21,7 @@ import java.util.function.Consumer;
  * and hands off seamlessly to FibTitleScreen with zero black flash.
  */
 public class FibLoadingOverlay extends LoadingOverlay {
+    private static final String STAGE2_REVEAL_PROP = "fibvisuals.stage2.reveal";
     private static final long FADE_IN_MS = 450L;
     private static final long FADE_OUT_MS = 520L;
 
@@ -32,6 +33,8 @@ public class FibLoadingOverlay extends LoadingOverlay {
 
     private long fadeOutStartMs = -1L;
     private float smoothProgress = 0.0f;
+    private boolean stage1Revealed = false;
+    private int renderedFrames = 0;
 
     public FibLoadingOverlay(Minecraft mc, ReloadInstance reload, Consumer<Optional<Throwable>> onFinish, boolean fadeIn) {
         super(mc, reload, onFinish, fadeIn);
@@ -42,6 +45,20 @@ public class FibLoadingOverlay extends LoadingOverlay {
         this.openTimeMs = Util.getMillis();
     }
 
+    private void revealStage2WindowIfPending() {
+        if (stage1Revealed) {
+            return;
+        }
+        stage1Revealed = true;
+        Object hook = System.getProperties().remove(STAGE2_REVEAL_PROP);
+        if (hook instanceof Runnable r) {
+            try {
+                r.run();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
     @Override
     public void render(GuiGraphics g, int mouseX, int mouseY, float partialTick) {
         int w = fibMc.getWindow().getGuiScaledWidth();
@@ -50,9 +67,17 @@ public class FibLoadingOverlay extends LoadingOverlay {
 
         FibThemeConfig theme = FibThemeConfig.get();
         if (!theme.isEnableCustomLoadingOverlay()) {
+            revealStage2WindowIfPending();
             super.render(g, mouseX, mouseY, partialTick);
             return;
         }
+
+        // Reveal the hidden Minecraft window on frame 2, right after frame 1 has been swapped to the front buffer,
+        // so the transition from the 60 FPS AWT splash to Stage 2 has zero blank/frozen frames.
+        if (!stage1Revealed && renderedFrames >= 1) {
+            revealStage2WindowIfPending();
+        }
+
         theme.ensureLoaded(fibMc);
 
         if (fibReload.isDone() && fadeOutStartMs == -1L) {
@@ -138,8 +163,11 @@ public class FibLoadingOverlay extends LoadingOverlay {
             g.drawString(font, tip, Math.max(16, (w - tipW) / 2), barY + 12, muted, false);
         }
 
+        renderedFrames++;
+
         // Complete handoff
         if (fadeOutStartMs >= 0L && (now - fadeOutStartMs) >= FADE_OUT_MS) {
+            revealStage2WindowIfPending();
             fibMc.setOverlay(null);
         }
     }

@@ -10,6 +10,7 @@ import org.lwjgl.system.MemoryStack;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.awt.GraphicsEnvironment;
 import java.lang.reflect.Constructor;
 import java.nio.FloatBuffer;
 import java.nio.IntBuffer;
@@ -30,25 +31,28 @@ import static org.lwjgl.opengl.GL32C.*;
 
 /**
  * Forge 1.20.1 ImmediateWindowProvider for Stage 1 startup experience.
- * Packaged in fibvisuals-early-*.jar (MC-BOOTSTRAP layer) so the main fibvisuals-*.jar
- * loads cleanly into the GAME layer with @Mod, Mixins, and resources intact.
+ * Packaged in fibvisuals-early-*.jar (MC-BOOTSTRAP layer).
  *
- * Threading model (Win32 HWND, Ixeris, macOS & Linux safe):
- * - main thread: owns GLFW HWND lifecycle and calls glfwPollEvents() in periodicTick().
- *   (Never create HWND on a temporary thread: Win32 destroys an HWND when its creator thread exits,
- *   and Ixeris relies on main-thread window ownership for post-handoff input events.)
- * - fibvisuals-early-render thread: owns OpenGL context for smooth VSync animation during startup,
- *   disposes early GL resources, then releases context (glfwMakeContextCurrent(0L)).
- * - Render thread (handoff): safely calls glfwMakeContextCurrent(window) + GL.createCapabilities().
+ * Windows dual-window seamless relay:
+ * - Stage 1 runs in a pure Java AWT 60 FPS window (WindowsAwtSplashWindow) on its own native Win32
+ *   message pump — zero GLFW/OpenGL/Ixeris contention, zero "(Not Responding)" freezes during both
+ *   FML/Mixin scanning (~10s) AND Minecraft.<init> / ModernUI / Embeddium init (~22s).
+ * - setupMinecraftWindow() creates the real GLFW game window invisibly at the exact same bounds,
+ *   then FibLoadingOverlay's first frame triggers revealGameWindowAndCloseSplash() for a zero-cut swap.
+ * - Non-Windows platforms retain the OpenGL async render thread path.
  */
 public class FibEarlyWindowProvider implements ImmediateWindowProvider {
     private static final Logger LOGGER = LoggerFactory.getLogger("fibvisuals/early");
+    private static final String REVEAL_PROP_KEY = "fibvisuals.stage2.reveal";
     private static final int[][] GL_VERSIONS = {{4, 6}, {4, 5}, {4, 4}, {4, 3}, {4, 2}, {4, 1}, {4, 0}, {3, 3}, {3, 2}};
     private static final int MAX_GLYPHS = 256;
+    private static final boolean USE_WIN_AWT_RELAY =
+            System.getProperty("os.name", "").toLowerCase().contains("win") && !GraphicsEnvironment.isHeadless();
 
     private final ScrambleAnimator animator = new ScrambleAnimator();
     private final AtomicBoolean handoffRequested = new AtomicBoolean(false);
     private final AtomicBoolean resourcesDisposed = new AtomicBoolean(false);
+    private final AtomicBoolean gameWindowRevealed = new AtomicBoolean(false);
     private final AtomicInteger fbWidthRef = new AtomicInteger(854);
     private final AtomicInteger fbHeightRef = new AtomicInteger(480);
     private final CountDownLatch renderReleasedLatch = new CountDownLatch(1);
@@ -56,10 +60,14 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
 
     private volatile long window;
     private volatile String glVersion = "3.2";
-    private Thread renderThread;
-    private volatile boolean workerContextInitialized = false;
     private volatile String cachedStatusText = "INITIALIZING MOD LOADER";
 
+    // Windows AWT relay state
+    private WindowsAwtSplashWindow awtSplash;
+
+    // Non-Windows OpenGL fallback state
+    private Thread renderThread;
+    private volatile boolean workerContextInitialized = false;
     private int bgProgram;
     private int uiProgram;
     private int bgVao;
@@ -72,11 +80,9 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
     private int uiUniformUseTex;
     private EarlyTextAtlas atlasLarge;
     private EarlyTextAtlas atlasSmall;
-
     private FloatBuffer fullQuadBuf;
     private FloatBuffer glyphVertsBuf;
     private FloatBuffer barVertsBuf;
-
     private float smoothProgress = 0.04f;
     private long lastFrameNanos = System.nanoTime();
     private long lastStatusPollNanos = 0L;
@@ -99,38 +105,27 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
         if (reqW <= 0) reqW = 854;
         if (reqH <= 0) reqH = 480;
 
-        glfwDefaultWindowHints();
-        glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
-        glfwWindowHint(GLFW_RESIZABLE, GLFW_TRUE);
-        glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
-        glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GLFW_TRUE);
-
-        long created = 0L;
-        for (int[] ver : GL_VERSIONS) {
-            glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, ver[0]);
-            glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, ver[1]);
-            created = glfwCreateWindow(reqW, reqH, "Fungal Infection : Blasphemy", 0L, 0L);
-            if (created != 0L) {
-                glVersion = ver[0] + "." + ver[1];
-                break;
-            }
+        if (USE_WIN_AWT_RELAY) {
+            probeGlVersionHidden();
+            awtSplash = new WindowsAwtSplashWindow(reqW, reqH, animator, () -> cachedStatusText);
+            Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+                if (awtSplash != null) awtSplash.close();
+            }, "fibvisuals-splash-shutdown"));
+            LOGGER.info("Initialized fibvisuals early splash (OpenGL {}) via Windows 60FPS AWT dual-window relay", glVersion);
+            return this::periodicTick;
         }
-        if (created == 0L) {
-            throw new IllegalStateException("Unable to create OpenGL context for fibvisuals early window");
-        }
-        this.window = created;
 
+        // Non-Windows fallback: native GLFW window + async GL render thread
+        window = createGlfwWindow(reqW, reqH, "Fungal Infection : Blasphemy", false);
         GLFWVidMode vid = glfwGetVideoMode(glfwGetPrimaryMonitor());
         if (vid != null) {
             glfwSetWindowPos(window, (vid.width() - reqW) / 2, (vid.height() - reqH) / 2);
         }
-
         glfwSetFramebufferSizeCallback(window, (win, w, h) -> {
             fbWidthRef.set(Math.max(1, w));
             fbHeightRef.set(Math.max(1, h));
         });
 
-        // Paint first frame on main thread, then release context immediately for the VSync render thread
         glfwMakeContextCurrent(window);
         GL.createCapabilities();
         glfwSwapInterval(0);
@@ -150,56 +145,45 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
         return this::periodicTick;
     }
 
-    private void renderLoop() {
-        if (window == 0L) {
-            renderReleasedLatch.countDown();
-            return;
+    private void probeGlVersionHidden() {
+        long probe = createGlfwWindow(64, 64, "", false);
+        if (probe != 0L) {
+            glfwDestroyWindow(probe);
         }
-        try {
-            glfwMakeContextCurrent(window);
-            GL.createCapabilities();
-            glfwSwapInterval(1);
-            workerContextInitialized = true;
-            lastFrameNanos = System.nanoTime();
+    }
 
-            while (!handoffRequested.get()) {
-                long frameStart = System.nanoTime();
-                renderFrame();
-                // Safety fallback if GPU driver ignores VSync (prevents 100% CPU spin)
-                long elapsedMs = (System.nanoTime() - frameStart) / 1_000_000L;
-                if (elapsedMs < 4L) {
-                    try {
-                        Thread.sleep(8L);
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                        break;
-                    }
-                }
+    private long createGlfwWindow(int reqW, int reqH, String title, boolean visible) {
+        glfwDefaultWindowHints();
+        glfwWindowHint(GLFW_VISIBLE, visible ? GLFW_TRUE : GLFW_FALSE);
+        glfwWindowHint(GLFW_RESIZABLE, GLFW_TRUE);
+        glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
+        glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GLFW_TRUE);
+
+        long created = 0L;
+        for (int[] ver : GL_VERSIONS) {
+            glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, ver[0]);
+            glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, ver[1]);
+            created = glfwCreateWindow(reqW, reqH, title, 0L, 0L);
+            if (created != 0L) {
+                glVersion = ver[0] + "." + ver[1];
+                break;
             }
-        } catch (Throwable t) {
-            LOGGER.warn("Early render thread stopped: {}", t.toString());
-        } finally {
-            try {
-                if (workerContextInitialized && resourcesDisposed.compareAndSet(false, true)) {
-                    disposeGlResources();
-                }
-            } catch (Throwable ignored) {
-            }
-            try {
-                glfwMakeContextCurrent(0L);
-            } catch (Throwable ignored) {
-            }
-            renderReleasedLatch.countDown();
         }
+        if (created == 0L) {
+            throw new IllegalStateException("Unable to create OpenGL context for fibvisuals");
+        }
+        return created;
     }
 
     @Override
     public void periodicTick() {
-        if (handoffRequested.get() || window == 0L) {
+        if (handoffRequested.get()) {
             return;
         }
-        glfwPollEvents();
-        updateFramebufferDimensions();
+        if (!USE_WIN_AWT_RELAY && window != 0L) {
+            glfwPollEvents();
+            updateFramebufferDimensions();
+        }
         long now = System.nanoTime();
         if (now - lastStatusPollNanos > 125_000_000L) {
             lastStatusPollNanos = now;
@@ -209,7 +193,13 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
 
     @Override
     public void updateFramebufferSize(IntConsumer width, IntConsumer height) {
-        updateFramebufferDimensions();
+        if (window != 0L) {
+            updateFramebufferDimensions();
+        } else if (awtSplash != null) {
+            int[] b = awtSplash.getWindowBounds();
+            fbWidthRef.set(b[2]);
+            fbHeightRef.set(b[3]);
+        }
         width.accept(fbWidthRef.get());
         height.accept(fbHeightRef.get());
     }
@@ -217,6 +207,50 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
     @Override
     public long setupMinecraftWindow(IntSupplier width, IntSupplier height, Supplier<String> title, LongSupplier monitor) {
         handoffRequested.set(true);
+
+        if (USE_WIN_AWT_RELAY) {
+            int[] bounds = awtSplash != null ? awtSplash.getWindowBounds() : new int[]{100, 100, 854, 480};
+            int targetW = width.getAsInt() > 0 ? width.getAsInt() : bounds[2];
+            int targetH = height.getAsInt() > 0 ? height.getAsInt() : bounds[3];
+            String winTitle = title.get();
+            if (winTitle == null || winTitle.isEmpty()) {
+                winTitle = "Fungal Infection : Blasphemy";
+            }
+
+            // Create the real Minecraft GLFW window invisibly on the exact thread Forge/Ixeris expects
+            window = createGlfwWindow(targetW, targetH, winTitle, false);
+            glfwSetWindowPos(window, bounds[0], bounds[1]);
+            glfwMakeContextCurrent(window);
+            GL.createCapabilities();
+            updateFramebufferDimensions();
+
+            // Pre-clear to matching dark charcoal so first revealed frame never flashes white
+            glClearColor(0.048f, 0.036f, 0.044f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            glfwSwapBuffers(window);
+
+            // Register one-shot cross-layer reveal hook for FibLoadingOverlay's first rendered frame
+            System.getProperties().put(REVEAL_PROP_KEY, (Runnable) this::revealGameWindowAndCloseSplash);
+
+            // Safety watchdog: ensure game window always reveals even if another mod bypasses LoadingOverlay
+            Thread watchdog = new Thread(() -> {
+                try {
+                    Thread.sleep(15_000L);
+                } catch (InterruptedException ignored) {
+                    return;
+                }
+                if (!gameWindowRevealed.get()) {
+                    LOGGER.info("Safety watchdog revealing Minecraft window after 15s");
+                    revealGameWindowAndCloseSplash();
+                }
+            }, "fibvisuals-reveal-watchdog");
+            watchdog.setDaemon(true);
+            watchdog.start();
+
+            return window;
+        }
+
+        // Non-Windows path
         if (renderThread != null) {
             try {
                 boolean finished = renderReleasedLatch.await(1500L, TimeUnit.MILLISECONDS);
@@ -232,7 +266,6 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
 
         glfwMakeContextCurrent(window);
         GL.createCapabilities();
-
         if (resourcesDisposed.compareAndSet(false, true)) {
             disposeGlResources();
         }
@@ -249,8 +282,35 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
         return window;
     }
 
+    private void revealGameWindowAndCloseSplash() {
+        if (!gameWindowRevealed.compareAndSet(false, true)) {
+            return;
+        }
+        System.getProperties().remove(REVEAL_PROP_KEY);
+        long win = this.window;
+        if (win != 0L) {
+            try {
+                if (awtSplash != null) {
+                    int[] b = awtSplash.getWindowBounds();
+                    glfwSetWindowPos(win, b[0], b[1]);
+                }
+                glfwShowWindow(win);
+                glfwFocusWindow(win);
+            } catch (Throwable t) {
+                LOGGER.warn("Error revealing Minecraft window: {}", t.toString());
+            }
+        }
+        if (awtSplash != null) {
+            awtSplash.close();
+            awtSplash = null;
+        }
+    }
+
     @Override
     public boolean positionWindow(Optional<Object> monitor, IntConsumer widthSetter, IntConsumer heightSetter, IntConsumer xSetter, IntConsumer ySetter) {
+        if (window == 0L) {
+            return false;
+        }
         try (MemoryStack stack = MemoryStack.stackPush()) {
             IntBuffer w = stack.mallocInt(1);
             IntBuffer h = stack.mallocInt(1);
@@ -282,6 +342,7 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
                 return (T) ctor.newInstance(mc.get(), ri.get(), ex, fade);
             } catch (Throwable t) {
                 LOGGER.warn("Falling back to vanilla LoadingOverlay because FibLoadingOverlay could not be created: {}", t.toString());
+                revealGameWindowAndCloseSplash();
                 try {
                     ClassLoader loader = gameLayer != null ? gameLayer.findLoader("minecraft") : Thread.currentThread().getContextClassLoader();
                     Class<?> vanilla = Class.forName("net.minecraft.client.gui.screens.LoadingOverlay", true, loader);
@@ -309,7 +370,50 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
         return glVersion;
     }
 
+    private void renderLoop() {
+        if (window == 0L) {
+            renderReleasedLatch.countDown();
+            return;
+        }
+        try {
+            glfwMakeContextCurrent(window);
+            GL.createCapabilities();
+            glfwSwapInterval(1);
+            workerContextInitialized = true;
+            lastFrameNanos = System.nanoTime();
+
+            while (!handoffRequested.get()) {
+                long frameStart = System.nanoTime();
+                renderFrame();
+                long elapsedMs = (System.nanoTime() - frameStart) / 1_000_000L;
+                if (elapsedMs < 4L) {
+                    try {
+                        Thread.sleep(8L);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            LOGGER.warn("Early render thread stopped: {}", t.toString());
+        } finally {
+            try {
+                if (workerContextInitialized && resourcesDisposed.compareAndSet(false, true)) {
+                    disposeGlResources();
+                }
+            } catch (Throwable ignored) {
+            }
+            try {
+                glfwMakeContextCurrent(0L);
+            } catch (Throwable ignored) {
+            }
+            renderReleasedLatch.countDown();
+        }
+    }
+
     private void updateFramebufferDimensions() {
+        if (window == 0L) return;
         try (MemoryStack stack = MemoryStack.stackPush()) {
             IntBuffer w = stack.mallocInt(1);
             IntBuffer h = stack.mallocInt(1);
@@ -335,46 +439,19 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
                 out vec4 fragColor;
                 uniform float uTime;
                 uniform vec2 uRes;
-
-                float hash(vec2 p) {
-                    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
-                }
-
+                float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123); }
                 void main() {
                     vec2 uv = vUv;
                     vec3 base = vec3(0.048, 0.036, 0.044);
-
                     vec2 d = uv - 0.5;
-                    float vig = 1.0 - dot(d, d) * 0.95;
-                    base *= clamp(vig, 0.45, 1.0);
-
+                    base *= clamp(1.0 - dot(d, d) * 0.95, 0.45, 1.0);
                     float tFrame = floor(uTime * 24.0);
-                    float grain = hash(gl_FragCoord.xy + vec2(tFrame * 17.3, tFrame * 9.1));
-                    base += (grain - 0.5) * 0.038;
-
-                    vec2 cell = floor(uv * vec2(48.0, 27.0) + vec2(tFrame * 0.37, 0.0));
-                    float speckChance = hash(cell + tFrame * 1.13);
-                    if (speckChance > 0.9965) {
-                        vec2 local = fract(uv * vec2(48.0, 27.0)) - 0.5;
-                        float dist = length(local);
-                        float dust = smoothstep(0.16, 0.02, dist);
-                        base += vec3(0.55, 0.50, 0.48) * dust;
-                    }
-
-                    float scratchX = hash(vec2(tFrame * 0.25, 3.7));
-                    if (scratchX > 0.72) {
-                        float lineDist = abs(uv.x - fract(scratchX * 13.7));
-                        float scratch = smoothstep(0.0022, 0.0, lineDist) * 0.14;
-                        base += vec3(scratch);
-                    }
-
+                    base += (hash(gl_FragCoord.xy + vec2(tFrame * 17.3, tFrame * 9.1)) - 0.5) * 0.038;
                     float pulse = 0.018 * (0.5 + 0.5 * sin(uTime * 1.2));
                     base += vec3(pulse, 0.0, 0.003) * exp(-dot(d, d) * 5.0);
-
                     fragColor = vec4(base, 1.0);
                 }
                 """;
-
         String uiVert = """
                 #version 150 core
                 in vec2 aPos;
@@ -399,8 +476,7 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
                 uniform int uUseTex;
                 void main() {
                     if (uUseTex == 1) {
-                        float a = texture(uTex, vUv).a;
-                        fragColor = vec4(vColor.rgb, vColor.a * a);
+                        fragColor = vec4(vColor.rgb, vColor.a * texture(uTex, vUv).a);
                     } else {
                         fragColor = vColor;
                     }
@@ -468,8 +544,7 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
             float rawTotalW = 0f;
             float rawTracking = 2.0f;
             for (int i = 0; i < count; i++) {
-                EarlyTextAtlas.Glyph g = atlasLarge.glyph(frames.get(i).ch());
-                rawTotalW += g.advance() + rawTracking;
+                rawTotalW += atlasLarge.glyph(frames.get(i).ch()).advance() + rawTracking;
             }
             float maxLineW = fbWidth * 0.86f;
             float fitScale = rawTotalW * scale > maxLineW ? (maxLineW / Math.max(1f, rawTotalW)) : scale;
