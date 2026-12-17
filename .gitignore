@@ -1,0 +1,12 @@
+.gradle/
+build/
+run/
+out/
+.idea/
+*.iml
+.vscode/
+*.log
+libs/*.jar
+related_mods/
+!gradle/wrapper/gradle-wrapper.jar
+.agents/

@@ -1,0 +1,12 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "com.fibvisuals.mixin",
+  "compatibilityLevel": "JAVA_17",
+  "refmap": "fibvisuals.refmap.json",
+  "mixins": [],
+  "client": [],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}
