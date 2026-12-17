@@ -25,7 +25,7 @@ import java.util.Optional;
  * - assets/<dlc_namespace>/fib_visuals/extension.json (future DLC extensions)
  */
 public final class FibThemeConfig {
-    private static final ResourceLocation THEME_PATH = new ResourceLocation(FibVisuals.MOD_ID, "fib_visuals/theme.json");
+    private static final ResourceLocation THEME_PATH = ResourceLocation.fromNamespaceAndPath(FibVisuals.MOD_ID, "fib_visuals/theme.json");
     private static final FibThemeConfig INSTANCE = new FibThemeConfig();
 
     public record WallpaperLayer(ResourceLocation texture, float parallax, float alpha) {}

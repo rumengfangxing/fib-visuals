@@ -432,8 +432,17 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
 
     private String readSafeStartupMessage() {
         try {
-            Optional<String> msg = StartupNotificationManager.getCurrent();
-            return msg.orElse("INITIALIZING MOD LOADER").toUpperCase();
+            List<StartupNotificationManager.AgeMessage> messages = StartupNotificationManager.getMessages();
+            if (messages != null && !messages.isEmpty()) {
+                StartupNotificationManager.AgeMessage latest = messages.get(messages.size() - 1);
+                if (latest != null && latest.message() != null) {
+                    String text = latest.message().getText();
+                    if (text != null && !text.isBlank()) {
+                        return text.trim().toUpperCase();
+                    }
+                }
+            }
+            return "INITIALIZING MOD LOADER";
         } catch (Throwable ignored) {
             return "INITIALIZING MOD LOADER";
         }
