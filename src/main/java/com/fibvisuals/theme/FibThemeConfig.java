@@ -1,0 +1,244 @@
+package com.fibvisuals.theme;
+
+import com.fibvisuals.FibVisuals;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import net.minecraft.client.Minecraft;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.server.packs.resources.Resource;
+import net.minecraft.server.packs.resources.ResourceManager;
+
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+
+/**
+ * Data-driven theme and DLC extension registry loaded from:
+ * - assets/fibvisuals/fib_visuals/theme.json (base theme)
+ * - assets/<dlc_namespace>/fib_visuals/extension.json (future DLC extensions)
+ */
+public final class FibThemeConfig {
+    private static final ResourceLocation THEME_PATH = new ResourceLocation(FibVisuals.MOD_ID, "fib_visuals/theme.json");
+    private static final FibThemeConfig INSTANCE = new FibThemeConfig();
+
+    public record WallpaperLayer(ResourceLocation texture, float parallax, float alpha) {}
+    public record NoticeEntry(String tag, String title, String body) {}
+    public record DlcBadge(String namespace, String name, String version, int accentRgb) {}
+
+    private boolean loaded = false;
+    private boolean enableCustomTitleScreen = true;
+    private boolean enableCustomLoadingOverlay = true;
+    private boolean enableCustomDirtBackground = true;
+
+    private String brandTitle = "FUNGAL INFECTION";
+    private String brandSubtitle = "BLASPHEMY  //  PRE-RELEASE";
+    private int accentColor = 0xFFFF1F1F;
+    private int backgroundColor = 0xFF0D0A0C;
+
+    private String wallpaperMode = "parallax";
+    private final List<WallpaperLayer> layers = new ArrayList<>();
+    private String sequencePrefix = "fibvisuals:textures/gui/wallpaper_seq/frame_";
+    private int sequenceFrameCount = 0;
+    private int sequenceFps = 12;
+    private int sporeCount = 48;
+    private float grainStrength = 0.08f;
+    private float scanlineAlpha = 0.05f;
+
+    private final List<NoticeEntry> notices = new ArrayList<>();
+    private final List<String> loadingTips = new ArrayList<>();
+    private final List<DlcBadge> dlcBadges = new ArrayList<>();
+
+    private FibThemeConfig() {
+        loadingTips.add("档案 01：隔离协议失效后，旧世界军工义体与禁忌巫术成为仅存的两条防线。");
+        notices.add(new NoticeEntry("PRE-RELEASE", "隔离区终端已上线", "本版本为《菌染亵渎》预发布切片。"));
+    }
+
+    public static FibThemeConfig get() {
+        return INSTANCE;
+    }
+
+    public synchronized void ensureLoaded(Minecraft mc) {
+        if (!loaded && mc != null && mc.getResourceManager() != null) {
+            reload(mc.getResourceManager());
+        }
+    }
+
+    public synchronized void reload(ResourceManager rm) {
+        loaded = true;
+        layers.clear();
+        notices.clear();
+        loadingTips.clear();
+        dlcBadges.clear();
+
+        Optional<Resource> baseRes = rm.getResource(THEME_PATH);
+        if (baseRes.isPresent()) {
+            try (BufferedReader reader = new BufferedReader(new InputStreamReader(baseRes.get().open(), StandardCharsets.UTF_8))) {
+                JsonObject root = JsonParser.parseReader(reader).getAsJsonObject();
+                applyBaseTheme(root);
+            } catch (Exception e) {
+                FibVisuals.LOGGER.warn("Failed to parse base theme.json: {}", e.toString());
+            }
+        }
+
+        // Discover DLC extensions across all loaded resource namespaces
+        Map<ResourceLocation, Resource> found = rm.listResources("fib_visuals", loc -> loc.getPath().endsWith("/extension.json") || loc.getPath().equals("fib_visuals/extension.json"));
+        for (Map.Entry<ResourceLocation, Resource> entry : found.entrySet()) {
+            ResourceLocation loc = entry.getKey();
+            try (BufferedReader reader = new BufferedReader(new InputStreamReader(entry.getValue().open(), StandardCharsets.UTF_8))) {
+                JsonObject ext = JsonParser.parseReader(reader).getAsJsonObject();
+                applyDlcExtension(loc.getNamespace(), ext);
+            } catch (Exception e) {
+                FibVisuals.LOGGER.warn("Failed to parse DLC extension {}: {}", loc, e.toString());
+            }
+        }
+
+        if (loadingTips.isEmpty()) {
+            loadingTips.add("正在同步隔离区档案...");
+        }
+        FibVisuals.LOGGER.info("Loaded fibvisuals theme: {} layers, {} notices, {} tips, {} DLC extensions",
+                layers.size(), notices.size(), loadingTips.size(), dlcBadges.size());
+    }
+
+    private void applyBaseTheme(JsonObject root) {
+        enableCustomTitleScreen = getBool(root, "enable_custom_title_screen", true);
+        enableCustomLoadingOverlay = getBool(root, "enable_custom_loading_overlay", true);
+        enableCustomDirtBackground = getBool(root, "enable_custom_dirt_background", true);
+        brandTitle = getStr(root, "brand_title", brandTitle);
+        brandSubtitle = getStr(root, "brand_subtitle", brandSubtitle);
+        accentColor = parseHexColor(getStr(root, "accent_color", "#FF1F1F"), 0xFFFF1F1F);
+        backgroundColor = parseHexColor(getStr(root, "background_color", "#0D0A0C"), 0xFF0D0A0C);
+
+        if (root.has("wallpaper") && root.get("wallpaper").isJsonObject()) {
+            JsonObject wp = root.getAsJsonObject("wallpaper");
+            wallpaperMode = getStr(wp, "mode", "parallax");
+            sporeCount = Math.max(0, Math.min(180, getInt(wp, "spore_count", 48)));
+            grainStrength = getFloat(wp, "grain_strength", 0.08f);
+            scanlineAlpha = getFloat(wp, "scanline_alpha", 0.05f);
+
+            if (wp.has("layers") && wp.get("layers").isJsonArray()) {
+                for (JsonElement el : wp.getAsJsonArray("layers")) {
+                    if (!el.isJsonObject()) continue;
+                    JsonObject l = el.getAsJsonObject();
+                    String tex = getStr(l, "texture", "");
+                    if (!tex.isEmpty()) {
+                        ResourceLocation rl = ResourceLocation.tryParse(tex);
+                        if (rl != null) {
+                            layers.add(new WallpaperLayer(rl, getFloat(l, "parallax", 0.02f), getFloat(l, "alpha", 1.0f)));
+                        }
+                    }
+                }
+            }
+            if (wp.has("sequence") && wp.get("sequence").isJsonObject()) {
+                JsonObject seq = wp.getAsJsonObject("sequence");
+                sequencePrefix = getStr(seq, "prefix", sequencePrefix);
+                sequenceFrameCount = Math.max(0, getInt(seq, "frame_count", 0));
+                sequenceFps = Math.max(1, Math.min(60, getInt(seq, "fps", 12)));
+            }
+        }
+
+        appendNotices(root);
+        appendTips(root);
+    }
+
+    private void applyDlcExtension(String namespace, JsonObject ext) {
+        String name = getStr(ext, "display_name", namespace.toUpperCase());
+        String version = getStr(ext, "version", "1.0");
+        int badgeColor = parseHexColor(getStr(ext, "accent_color", "#FF1F1F"), accentColor);
+        dlcBadges.add(new DlcBadge(namespace, name, version, badgeColor));
+
+        if (ext.has("override_wallpaper_layers") && ext.get("override_wallpaper_layers").isJsonArray()) {
+            layers.clear();
+            for (JsonElement el : ext.getAsJsonArray("override_wallpaper_layers")) {
+                if (!el.isJsonObject()) continue;
+                JsonObject l = el.getAsJsonObject();
+                ResourceLocation rl = ResourceLocation.tryParse(getStr(l, "texture", ""));
+                if (rl != null) {
+                    layers.add(new WallpaperLayer(rl, getFloat(l, "parallax", 0.02f), getFloat(l, "alpha", 1.0f)));
+                }
+            }
+        }
+        appendNotices(ext);
+        appendTips(ext);
+    }
+
+    private void appendNotices(JsonObject obj) {
+        if (!obj.has("notices") || !obj.get("notices").isJsonArray()) return;
+        for (JsonElement el : obj.getAsJsonArray("notices")) {
+            if (!el.isJsonObject()) continue;
+            JsonObject n = el.getAsJsonObject();
+            notices.add(new NoticeEntry(
+                    getStr(n, "tag", "INFO"),
+                    getStr(n, "title", ""),
+                    getStr(n, "body", "")
+            ));
+        }
+    }
+
+    private void appendTips(JsonObject obj) {
+        if (!obj.has("loading_tips") || !obj.get("loading_tips").isJsonArray()) return;
+        JsonArray arr = obj.getAsJsonArray("loading_tips");
+        for (JsonElement el : arr) {
+            if (el.isJsonPrimitive()) {
+                String tip = el.getAsString().trim();
+                if (!tip.isEmpty()) {
+                    loadingTips.add(tip);
+                }
+            }
+        }
+    }
+
+    private static boolean getBool(JsonObject o, String k, boolean def) {
+        return o.has(k) && o.get(k).isJsonPrimitive() ? o.get(k).getAsBoolean() : def;
+    }
+
+    private static String getStr(JsonObject o, String k, String def) {
+        return o.has(k) && o.get(k).isJsonPrimitive() ? o.get(k).getAsString() : def;
+    }
+
+    private static int getInt(JsonObject o, String k, int def) {
+        return o.has(k) && o.get(k).isJsonPrimitive() ? o.get(k).getAsInt() : def;
+    }
+
+    private static float getFloat(JsonObject o, String k, float def) {
+        return o.has(k) && o.get(k).isJsonPrimitive() ? o.get(k).getAsFloat() : def;
+    }
+
+    private static int parseHexColor(String hex, int fallback) {
+        try {
+            String clean = hex.startsWith("#") ? hex.substring(1) : hex;
+            if (clean.length() == 6) {
+                return 0xFF000000 | Integer.parseInt(clean, 16);
+            } else if (clean.length() == 8) {
+                return (int) Long.parseLong(clean, 16);
+            }
+        } catch (NumberFormatException ignored) {
+        }
+        return fallback;
+    }
+
+    public boolean isEnableCustomTitleScreen() { return enableCustomTitleScreen; }
+    public boolean isEnableCustomLoadingOverlay() { return enableCustomLoadingOverlay; }
+    public boolean isEnableCustomDirtBackground() { return enableCustomDirtBackground; }
+    public String getBrandTitle() { return brandTitle; }
+    public String getBrandSubtitle() { return brandSubtitle; }
+    public int getAccentColor() { return accentColor; }
+    public int getBackgroundColor() { return backgroundColor; }
+    public String getWallpaperMode() { return wallpaperMode; }
+    public List<WallpaperLayer> getLayers() { return Collections.unmodifiableList(layers); }
+    public String getSequencePrefix() { return sequencePrefix; }
+    public int getSequenceFrameCount() { return sequenceFrameCount; }
+    public int getSequenceFps() { return sequenceFps; }
+    public int getSporeCount() { return sporeCount; }
+    public float getGrainStrength() { return grainStrength; }
+    public float getScanlineAlpha() { return scanlineAlpha; }
+    public List<NoticeEntry> getNotices() { return Collections.unmodifiableList(notices); }
+    public List<String> getLoadingTips() { return Collections.unmodifiableList(loadingTips); }
+    public List<DlcBadge> getDlcBadges() { return Collections.unmodifiableList(dlcBadges); }
+}

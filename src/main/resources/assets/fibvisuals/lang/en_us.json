@@ -1,2 +1,13 @@
 {
+  "fibvisuals.menu.singleplayer": "SINGLEPLAYER",
+  "fibvisuals.menu.multiplayer": "MULTIPLAYER",
+  "fibvisuals.menu.mods": "MODULES",
+  "fibvisuals.menu.options": "SYSTEM",
+  "fibvisuals.menu.quit": "TERMINATE",
+  "fibvisuals.menu.notices": "QUARANTINE FEED",
+  "fibvisuals.menu.dlc_empty": "NO EXTERNAL DLC DETECTED",
+  "fibvisuals.menu.vanilla_toggle": "CLASSIC UI",
+  "fibvisuals.loading.status.init": "MOUNTING QUARANTINE MODULES",
+  "fibvisuals.loading.status.resources": "DECRYPTING RESOURCE ARCHIVES",
+  "fibvisuals.loading.status.finalize": "ESTABLISHING TERMINAL LINK"
 }

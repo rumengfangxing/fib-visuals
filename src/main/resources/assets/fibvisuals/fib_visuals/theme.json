@@ -1,0 +1,66 @@
+{
+  "schema_version": 1,
+  "enable_custom_title_screen": true,
+  "enable_custom_loading_overlay": true,
+  "enable_custom_dirt_background": true,
+  "brand_title": "FUNGAL INFECTION",
+  "brand_subtitle": "BLASPHEMY  //  PRE-RELEASE",
+  "accent_color": "#FF1F1F",
+  "background_color": "#0D0A0C",
+  "early_scramble": {
+    "words": [
+      "QUARANTINE",
+      "DECRYPT",
+      "PROTOCOL",
+      "FUNGAL",
+      "BLASPHEMY"
+    ],
+    "hold_ms": 620,
+    "scramble_ms": 680,
+    "gap_ms": 180,
+    "show_grain": true,
+    "show_progress_line": true
+  },
+  "wallpaper": {
+    "mode": "parallax",
+    "layers": [
+      {
+        "texture": "fibvisuals:textures/gui/wallpaper/bg_far.png",
+        "parallax": 0.015,
+        "alpha": 0.92
+      },
+      {
+        "texture": "fibvisuals:textures/gui/wallpaper/bg_mid.png",
+        "parallax": 0.032,
+        "alpha": 0.65
+      }
+    ],
+    "sequence": {
+      "prefix": "fibvisuals:textures/gui/wallpaper_seq/frame_",
+      "frame_count": 0,
+      "fps": 12
+    },
+    "spore_count": 48,
+    "grain_strength": 0.08,
+    "scanline_alpha": 0.05
+  },
+  "notices": [
+    {
+      "tag": "PRE-RELEASE",
+      "title": "隔离区终端已上线",
+      "body": "本版本为《菌染亵渎》预发布切片，已开放义体改造、战术处决与早期战区探索。"
+    },
+    {
+      "tag": "DLC-READY",
+      "title": "主题与扩展包接口就绪",
+      "body": "未来 DLC 可通过 assets/<modid>/fib_visuals/extension.json 自动注入壁纸、语录与徽章。"
+    }
+  ],
+  "loading_tips": [
+    "档案 01：隔离协议失效后，旧世界军工义体与禁忌巫术成为仅存的两条防线。",
+    "档案 02：面对硬化菌甲目标时，尝试使用处决破防或重载义体工具拆解护甲。",
+    "档案 03：右键世界终端即可接入战术地图，标记高危据点并部署压制器。",
+    "档案 04：极寒异变区并非避难所——携带足够的保温装备与燃素再行深入。",
+    "档案 05：听到无线电电流杂音时，请留意夜间的隔离区广播通告。"
+  ]
+}

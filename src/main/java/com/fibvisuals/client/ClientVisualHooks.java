@@ -1,0 +1,55 @@
+package com.fibvisuals.client;
+
+import com.fibvisuals.FibVisuals;
+import com.fibvisuals.menu.FibTitleScreen;
+import com.fibvisuals.theme.FibThemeConfig;
+import com.fibvisuals.theme.WallpaperRenderer;
+import net.minecraft.client.gui.screens.TitleScreen;
+import net.minecraft.server.packs.resources.ResourceManager;
+import net.minecraft.server.packs.resources.ResourceManagerReloadListener;
+import net.minecraftforge.api.distmarker.Dist;
+import net.minecraftforge.client.event.RegisterClientReloadListenersEvent;
+import net.minecraftforge.client.event.ScreenEvent;
+import net.minecraftforge.eventbus.api.SubscribeEvent;
+import net.minecraftforge.fml.common.Mod;
+
+/**
+ * Client-only event hooks for theme hot-reload and seamless TitleScreen takeover.
+ */
+public final class ClientVisualHooks {
+    private static boolean allowVanillaTitleOnce = false;
+
+    private ClientVisualHooks() {}
+
+    public static void allowNextVanillaTitle() {
+        allowVanillaTitleOnce = true;
+    }
+
+    @Mod.EventBusSubscriber(modid = FibVisuals.MOD_ID, bus = Mod.EventBusSubscriber.Bus.MOD, value = Dist.CLIENT)
+    public static final class ModBus {
+        @SubscribeEvent
+        public static void onRegisterReloadListeners(RegisterClientReloadListenersEvent event) {
+            event.registerReloadListener((ResourceManagerReloadListener) (ResourceManager rm) -> {
+                WallpaperRenderer.get().invalidateCache();
+                FibThemeConfig.get().reload(rm);
+            });
+        }
+    }
+
+    @Mod.EventBusSubscriber(modid = FibVisuals.MOD_ID, bus = Mod.EventBusSubscriber.Bus.FORGE, value = Dist.CLIENT)
+    public static final class ForgeBus {
+        @SubscribeEvent
+        public static void onScreenOpening(ScreenEvent.Opening event) {
+            if (!FibThemeConfig.get().isEnableCustomTitleScreen()) {
+                return;
+            }
+            if (event.getNewScreen() instanceof TitleScreen && !(event.getScreen() instanceof FibTitleScreen)) {
+                if (allowVanillaTitleOnce) {
+                    allowVanillaTitleOnce = false;
+                    return;
+                }
+                event.setNewScreen(new FibTitleScreen());
+            }
+        }
+    }
+}

@@ -1,2 +1,13 @@
 {
+  "fibvisuals.menu.singleplayer": "单人行动",
+  "fibvisuals.menu.multiplayer": "联机接入",
+  "fibvisuals.menu.mods": "模组矩阵",
+  "fibvisuals.menu.options": "系统设置",
+  "fibvisuals.menu.quit": "断开连接",
+  "fibvisuals.menu.notices": "隔离区通告",
+  "fibvisuals.menu.dlc_empty": "未检测到外部 DLC 扩展",
+  "fibvisuals.menu.vanilla_toggle": "原版界面",
+  "fibvisuals.loading.status.init": "正在挂载隔离区协议",
+  "fibvisuals.loading.status.resources": "正在解密资源档案",
+  "fibvisuals.loading.status.finalize": "正在建立终端链接"
 }
