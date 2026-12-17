@@ -15,7 +15,12 @@ import java.nio.FloatBuffer;
 import java.nio.IntBuffer;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
 import java.util.function.IntSupplier;
@@ -28,20 +33,31 @@ import static org.lwjgl.opengl.GL32C.*;
 /**
  * Forge 1.20.1 ImmediateWindowProvider for Stage 1 startup experience.
  * Zero net.minecraft.* dependencies — safe to load before @Mod initialization.
- * Enable in config/fml.toml by setting: earlyWindowProvider = "fibvisuals"
+ *
+ * Threading model (Ixeris & Windows WGL safe):
+ * - main thread: creates GLFW window, handles glfwPollEvents() in periodicTick().
+ * - fibvisuals-early-render thread: owns OpenGL context during startup for smooth ~45 FPS animation,
+ *   disposes all early GL resources, then releases context (glfwMakeContextCurrent(0L)).
+ * - Render thread (handoff): safely calls glfwMakeContextCurrent(window) + GL.createCapabilities().
  */
 public class FibEarlyWindowProvider implements ImmediateWindowProvider {
     private static final Logger LOGGER = LoggerFactory.getLogger("fibvisuals/early");
     private static final int[][] GL_VERSIONS = {{4, 6}, {4, 5}, {4, 4}, {4, 3}, {4, 2}, {4, 1}, {4, 0}, {3, 3}, {3, 2}};
+    private static final int MAX_GLYPHS = 256;
 
     private final ScrambleAnimator animator = new ScrambleAnimator();
-    private final AtomicBoolean handoffDone = new AtomicBoolean(false);
+    private final AtomicBoolean handoffRequested = new AtomicBoolean(false);
+    private final AtomicBoolean resourcesDisposed = new AtomicBoolean(false);
+    private final AtomicInteger fbWidthRef = new AtomicInteger(854);
+    private final AtomicInteger fbHeightRef = new AtomicInteger(480);
+    private final CountDownLatch renderReleasedLatch = new CountDownLatch(1);
     private final long startNanos = System.nanoTime();
 
     private long window;
-    private int fbWidth = 854;
-    private int fbHeight = 480;
     private String glVersion = "3.2";
+    private ScheduledExecutorService renderExecutor;
+    private volatile boolean workerContextInitialized = false;
+    private volatile String cachedStatusText = "INITIALIZING MOD LOADER";
 
     private int bgProgram;
     private int uiProgram;
@@ -53,7 +69,15 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
     private int uiUniformUseTex;
     private EarlyTextAtlas atlasLarge;
     private EarlyTextAtlas atlasSmall;
+
+    // Reusable off-heap buffers (zero per-frame GC / allocation churn)
+    private FloatBuffer fullQuadBuf;
+    private FloatBuffer glyphVertsBuf;
+    private FloatBuffer barVertsBuf;
+
     private float smoothProgress = 0.04f;
+    private long lastFrameNanos = System.nanoTime();
+    private long lastStatusPollNanos = 0L;
 
     private ModuleLayer gameLayer;
 
@@ -99,47 +123,117 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
             glfwSetWindowPos(window, (vid.width() - reqW) / 2, (vid.height() - reqH) / 2);
         }
 
-        glfwMakeContextCurrent(window);
-        glfwSwapInterval(1);
-        GL.createCapabilities();
-
-        updateFramebufferDimensions();
         glfwSetFramebufferSizeCallback(window, (win, w, h) -> {
-            this.fbWidth = Math.max(1, w);
-            this.fbHeight = Math.max(1, h);
+            fbWidthRef.set(Math.max(1, w));
+            fbHeightRef.set(Math.max(1, h));
         });
 
+        // Paint the first frame on main thread, then IMMEDIATELY release context for worker thread / handoff.
+        glfwMakeContextCurrent(window);
+        glfwSwapInterval(0);
+        GL.createCapabilities();
+        updateFramebufferDimensions();
         initGlResources();
         glfwShowWindow(window);
         renderFrame();
+        // Release WGL/GL context from main thread so the render worker and Render thread can acquire it cleanly
+        glfwMakeContextCurrent(0L);
 
-        LOGGER.info("Initialized fibvisuals early window (OpenGL {})", glVersion);
+        renderExecutor = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "fibvisuals-early-render");
+            t.setDaemon(true);
+            return t;
+        });
+        renderExecutor.scheduleWithFixedDelay(this::workerTick, 16L, 22L, TimeUnit.MILLISECONDS);
+
+        LOGGER.info("Initialized fibvisuals early window (OpenGL {}) with async render thread", glVersion);
         return this::periodicTick;
     }
 
     @Override
     public void periodicTick() {
-        if (handoffDone.get() || window == 0L) {
+        if (handoffRequested.get() || window == 0L) {
             return;
         }
+        // Keep GLFW event pumping strictly on the main thread; zero GL calls here.
         glfwPollEvents();
         updateFramebufferDimensions();
-        renderFrame();
+    }
+
+    private void workerTick() {
+        if (window == 0L) {
+            renderReleasedLatch.countDown();
+            return;
+        }
+        try {
+            if (!workerContextInitialized) {
+                glfwMakeContextCurrent(window);
+                GL.createCapabilities();
+                workerContextInitialized = true;
+            }
+            if (handoffRequested.get()) {
+                // Cleanly dispose early GL resources while this thread still owns the active context.
+                if (resourcesDisposed.compareAndSet(false, true)) {
+                    disposeGlResources();
+                }
+                glfwMakeContextCurrent(0L);
+                renderReleasedLatch.countDown();
+                if (renderExecutor != null) {
+                    renderExecutor.shutdown();
+                }
+                return;
+            }
+            renderFrame();
+        } catch (Throwable t) {
+            LOGGER.warn("Early render thread stopped: {}", t.toString());
+            try {
+                if (workerContextInitialized && resourcesDisposed.compareAndSet(false, true)) {
+                    disposeGlResources();
+                }
+            } catch (Throwable ignored) {
+            }
+            try {
+                glfwMakeContextCurrent(0L);
+            } catch (Throwable ignored) {
+            }
+            renderReleasedLatch.countDown();
+            if (renderExecutor != null) {
+                renderExecutor.shutdown();
+            }
+        }
     }
 
     @Override
     public void updateFramebufferSize(IntConsumer width, IntConsumer height) {
         updateFramebufferDimensions();
-        width.accept(fbWidth);
-        height.accept(fbHeight);
+        width.accept(fbWidthRef.get());
+        height.accept(fbHeightRef.get());
     }
 
     @Override
     public long setupMinecraftWindow(IntSupplier width, IntSupplier height, Supplier<String> title, LongSupplier monitor) {
-        handoffDone.set(true);
-        disposeGlResources();
+        handoffRequested.set(true);
+        if (renderExecutor != null) {
+            try {
+                boolean finished = renderReleasedLatch.await(1500L, TimeUnit.MILLISECONDS);
+                if (!finished) {
+                    LOGGER.warn("Timed out waiting for early render worker to release GL context");
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            renderExecutor.shutdownNow();
+            renderExecutor = null;
+        }
 
+        // Acquire context on the calling thread (Render thread under Ixeris) BEFORE any GL cleanup
         glfwMakeContextCurrent(window);
+        GL.createCapabilities();
+
+        if (resourcesDisposed.compareAndSet(false, true)) {
+            disposeGlResources();
+        }
+
         int targetW = width.getAsInt();
         int targetH = height.getAsInt();
         if (targetW > 0 && targetH > 0) {
@@ -217,8 +311,8 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
             IntBuffer w = stack.mallocInt(1);
             IntBuffer h = stack.mallocInt(1);
             glfwGetFramebufferSize(window, w, h);
-            fbWidth = Math.max(1, w.get(0));
-            fbHeight = Math.max(1, h.get(0));
+            fbWidthRef.set(Math.max(1, w.get(0)));
+            fbHeightRef.set(Math.max(1, h.get(0)));
         }
     }
 
@@ -247,12 +341,11 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
                     vec2 uv = vUv;
                     vec3 base = vec3(0.048, 0.036, 0.044);
 
-                    // Subtle vignette
                     vec2 d = uv - 0.5;
                     float vig = 1.0 - dot(d, d) * 0.95;
                     base *= clamp(vig, 0.45, 1.0);
 
-                    // Film grain animated at ~24fps
+                    // Animated film grain at ~24fps
                     float tFrame = floor(uTime * 24.0);
                     float grain = hash(gl_FragCoord.xy + vec2(tFrame * 17.3, tFrame * 9.1));
                     base += (grain - 0.5) * 0.038;
@@ -275,7 +368,7 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
                         base += vec3(scratch);
                     }
 
-                    // Subtle warm crimson bloom breathing in background
+                    // Subtle crimson bloom breathing
                     float pulse = 0.018 * (0.5 + 0.5 * sin(uTime * 1.2));
                     base += vec3(pulse, 0.0, 0.003) * exp(-dot(d, d) * 5.0);
 
@@ -326,6 +419,11 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
         quadVao = glGenVertexArrays();
         quadVbo = glGenBuffers();
 
+        fullQuadBuf = BufferUtils.createFloatBuffer(12);
+        fullQuadBuf.put(new float[]{-1f, -1f, 1f, -1f, 1f, 1f, -1f, -1f, 1f, 1f, -1f, 1f}).flip();
+        glyphVertsBuf = BufferUtils.createFloatBuffer(MAX_GLYPHS * 6 * 8);
+        barVertsBuf = BufferUtils.createFloatBuffer(12 * 8);
+
         atlasLarge = new EarlyTextAtlas(92);
         atlasSmall = new EarlyTextAtlas(18);
     }
@@ -333,6 +431,11 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
     private void renderFrame() {
         long now = System.nanoTime();
         float timeSec = (now - startNanos) / 1_000_000_000.0f;
+        float dt = Math.max(0.001f, Math.min(0.1f, (now - lastFrameNanos) / 1_000_000_000.0f));
+        lastFrameNanos = now;
+
+        int fbWidth = fbWidthRef.get();
+        int fbHeight = fbHeightRef.get();
 
         glViewport(0, 0, fbWidth, fbHeight);
         glClearColor(0.048f, 0.036f, 0.044f, 1.0f);
@@ -344,11 +447,9 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
         glUniform1f(bgUniformTime, timeSec);
         glUniform2f(bgUniformRes, fbWidth, fbHeight);
 
-        FloatBuffer fullQuad = BufferUtils.createFloatBuffer(12);
-        fullQuad.put(new float[]{-1f, -1f, 1f, -1f, 1f, 1f, -1f, -1f, 1f, 1f, -1f, 1f}).flip();
         glBindVertexArray(quadVao);
         glBindBuffer(GL_ARRAY_BUFFER, quadVbo);
-        glBufferData(GL_ARRAY_BUFFER, fullQuad, GL_STREAM_DRAW);
+        glBufferData(GL_ARRAY_BUFFER, fullQuadBuf, GL_STREAM_DRAW);
         glEnableVertexAttribArray(0);
         glDisableVertexAttribArray(1);
         glDisableVertexAttribArray(2);
@@ -364,10 +465,11 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
         float scale = Math.max(0.55f, Math.min(1.45f, fbWidth / 1280.0f));
         List<ScrambleAnimator.GlyphFrame> frames = animator.sample(now);
         if (!frames.isEmpty()) {
+            int count = Math.min(frames.size(), MAX_GLYPHS);
             float totalW = 0f;
             float tracking = 2.0f * scale;
-            for (ScrambleAnimator.GlyphFrame gf : frames) {
-                EarlyTextAtlas.Glyph g = atlasLarge.glyph(gf.ch());
+            for (int i = 0; i < count; i++) {
+                EarlyTextAtlas.Glyph g = atlasLarge.glyph(frames.get(i).ch());
                 totalW += (g.advance() * scale) + tracking;
             }
             float startX = (fbWidth - totalW) * 0.5f;
@@ -375,57 +477,63 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
 
             glUniform1i(uiUniformUseTex, 1);
             glBindTexture(GL_TEXTURE_2D, atlasLarge.textureId());
+            glyphVertsBuf.clear();
             float cursorX = startX;
-            FloatBuffer verts = BufferUtils.createFloatBuffer(frames.size() * 6 * 8);
-            for (ScrambleAnimator.GlyphFrame gf : frames) {
+            for (int i = 0; i < count; i++) {
+                ScrambleAnimator.GlyphFrame gf = frames.get(i);
                 EarlyTextAtlas.Glyph g = atlasLarge.glyph(gf.ch());
                 float r = gf.red() ? 1.0f : 0.96f;
                 float gr = gf.red() ? 0.12f : 0.95f;
                 float b = gf.red() ? 0.12f : 0.95f;
-                appendQuad(verts, cursorX, startY, g.width() * scale, g.height() * scale,
+                appendQuad(glyphVertsBuf, cursorX, startY, g.width() * scale, g.height() * scale,
                         g.u0(), g.v0(), g.u1(), g.v1(), r, gr, b, gf.alpha());
                 cursorX += g.advance() * scale + tracking;
             }
-            verts.flip();
-            drawUiBatch(verts, frames.size() * 6);
+            glyphVertsBuf.flip();
+            drawUiBatch(glyphVertsBuf, count * 6);
         }
 
-        // Subtitle from StartupNotificationManager
-        String statusText = readSafeStartupMessage();
+        // Poll StartupNotificationManager at ~8 Hz to avoid lock contention during heavy loading
+        if (now - lastStatusPollNanos > 125_000_000L) {
+            lastStatusPollNanos = now;
+            cachedStatusText = readSafeStartupMessage();
+        }
+        String statusText = cachedStatusText;
         if (!statusText.isEmpty()) {
-            String trimmed = statusText.length() > 64 ? statusText.substring(0, 64) + "..." : statusText;
+            int len = Math.min(statusText.length(), 64);
             float subW = 0f;
-            for (int i = 0; i < trimmed.length(); i++) {
-                subW += atlasSmall.glyph(trimmed.charAt(i)).advance();
+            for (int i = 0; i < len; i++) {
+                subW += atlasSmall.glyph(statusText.charAt(i)).advance();
             }
             float sx = (fbWidth - subW) * 0.5f;
             float sy = fbHeight - 48f;
             glUniform1i(uiUniformUseTex, 1);
             glBindTexture(GL_TEXTURE_2D, atlasSmall.textureId());
-            FloatBuffer subVerts = BufferUtils.createFloatBuffer(trimmed.length() * 6 * 8);
+            glyphVertsBuf.clear();
             float cx = sx;
-            for (int i = 0; i < trimmed.length(); i++) {
-                EarlyTextAtlas.Glyph g = atlasSmall.glyph(trimmed.charAt(i));
-                appendQuad(subVerts, cx, sy, g.width(), g.height(),
+            for (int i = 0; i < len; i++) {
+                EarlyTextAtlas.Glyph g = atlasSmall.glyph(statusText.charAt(i));
+                appendQuad(glyphVertsBuf, cx, sy, g.width(), g.height(),
                         g.u0(), g.v0(), g.u1(), g.v1(), 0.72f, 0.70f, 0.72f, 0.78f);
                 cx += g.advance();
             }
-            subVerts.flip();
-            drawUiBatch(subVerts, trimmed.length() * 6);
+            glyphVertsBuf.flip();
+            drawUiBatch(glyphVertsBuf, len * 6);
         }
 
-        // Bottom hairline crimson progress bar
-        smoothProgress = Math.min(0.96f, smoothProgress + 0.0022f);
+        // Smooth delta-time driven hairline crimson progress bar
+        float target = Math.min(0.95f, 1.0f - (float) Math.exp(-timeSec * 0.08f));
+        smoothProgress += (target - smoothProgress) * Math.min(1.0f, dt * 3.0f);
         float barH = 2.5f;
         float barY = fbHeight - barH - 18f;
         float barMargin = fbWidth * 0.14f;
         float barW = fbWidth - barMargin * 2f;
         glUniform1i(uiUniformUseTex, 0);
-        FloatBuffer barVerts = BufferUtils.createFloatBuffer(12 * 8);
-        appendQuad(barVerts, barMargin, barY, barW, barH, 0, 0, 0, 0, 0.35f, 0.12f, 0.14f, 0.55f);
-        appendQuad(barVerts, barMargin, barY, barW * smoothProgress, barH, 0, 0, 0, 0, 1.0f, 0.12f, 0.12f, 0.95f);
-        barVerts.flip();
-        drawUiBatch(barVerts, 12);
+        barVertsBuf.clear();
+        appendQuad(barVertsBuf, barMargin, barY, barW, barH, 0, 0, 0, 0, 0.35f, 0.12f, 0.14f, 0.55f);
+        appendQuad(barVertsBuf, barMargin, barY, barW * smoothProgress, barH, 0, 0, 0, 0, 1.0f, 0.12f, 0.12f, 0.95f);
+        barVertsBuf.flip();
+        drawUiBatch(barVertsBuf, 12);
 
         glfwSwapBuffers(window);
     }
@@ -475,6 +583,10 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
     }
 
     private void disposeGlResources() {
+        glUseProgram(0);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glBindVertexArray(0);
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
         if (atlasLarge != null) atlasLarge.dispose();
         if (atlasSmall != null) atlasSmall.dispose();
         if (quadVbo != 0) glDeleteBuffers(quadVbo);

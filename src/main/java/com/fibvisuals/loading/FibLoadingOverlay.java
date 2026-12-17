@@ -77,8 +77,13 @@ public class FibLoadingOverlay extends LoadingOverlay {
             fibMc.screen.render(g, mouseX, mouseY, partialTick);
         }
 
-        // Dynamic wallpaper backdrop (shares continuous time with TitleScreen)
-        WallpaperRenderer.get().render(g, w, h, mouseX, mouseY, overlayAlpha);
+        // When fading into FibTitleScreen, the screen underneath already renders the exact same live WallpaperRenderer
+        boolean fadingIntoFibTitle = fadeOutStartMs >= 0L
+                && fibMc.screen != null
+                && fibMc.screen.getClass().getName().equals("com.fibvisuals.menu.FibTitleScreen");
+        if (!fadingIntoFibTitle) {
+            WallpaperRenderer.get().render(g, w, h, mouseX, mouseY, overlayAlpha);
+        }
 
         // Progress calculation
         float rawProgress = Mth.clamp(fibReload.getActualProgress(), 0.0f, 1.0f);
