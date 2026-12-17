@@ -578,7 +578,7 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
 
         buf.put(x).put(y).put(u0).put(v0).put(r).put(g).put(b).put(a);
         buf.put(x + w).put(y + h).put(u1).put(v1).put(r).put(g).put(b).put(a);
-        buf.put(x + w).put(y + h).put(u0).put(v1).put(r).put(g).put(b).put(a);
+        buf.put(x).put(y + h).put(u0).put(v1).put(r).put(g).put(b).put(a);
     }
 
     private void disposeGlResources() {
