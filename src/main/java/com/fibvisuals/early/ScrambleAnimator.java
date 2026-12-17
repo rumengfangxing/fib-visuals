@@ -51,7 +51,7 @@ public final class ScrambleAnimator {
     private final long gapMs = 240L;
     private final Random random = new Random();
 
-    private final long startNanos;
+    private volatile long startNanos;
     private int lastTickSlot = -1;
     private char[] scrambleBuffer = new char[0];
 
@@ -93,6 +93,11 @@ public final class ScrambleAnimator {
         seq.add(cfg.finalTitle.isBlank() ? DEFAULT_FINAL_TITLE : cfg.finalTitle);
         this.sequence = seq;
         this.startNanos = System.nanoTime();
+    }
+
+    public void reset() {
+        this.startNanos = System.nanoTime();
+        this.lastTickSlot = -1;
     }
 
     public List<GlyphFrame> sample(long nowNanos) {
