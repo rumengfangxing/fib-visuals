@@ -1,6 +1,7 @@
 package com.fibvisuals.early;
 
 import net.minecraftforge.fml.loading.FMLConfig;
+import net.minecraftforge.fml.loading.FMLPaths;
 import net.minecraftforge.fml.loading.ImmediateWindowProvider;
 import net.minecraftforge.fml.loading.progress.StartupNotificationManager;
 import org.lwjgl.BufferUtils;
@@ -14,6 +15,7 @@ import java.awt.GraphicsEnvironment;
 import java.lang.reflect.Constructor;
 import java.nio.FloatBuffer;
 import java.nio.IntBuffer;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
@@ -107,7 +109,8 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
 
         if (USE_WIN_AWT_RELAY) {
             probeGlVersionHidden();
-            awtSplash = new WindowsAwtSplashWindow(reqW, reqH, animator, () -> cachedStatusText);
+            Path gameDir = resolveGameDir(arguments);
+            awtSplash = new WindowsAwtSplashWindow(reqW, reqH, gameDir, animator, () -> cachedStatusText);
             Runtime.getRuntime().addShutdownHook(new Thread(() -> {
                 if (awtSplash != null) awtSplash.close();
             }, "fibvisuals-splash-shutdown"));
@@ -143,6 +146,21 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
 
         LOGGER.info("Initialized fibvisuals early window (OpenGL {}) with async VSync render thread", glVersion);
         return this::periodicTick;
+    }
+
+    private static Path resolveGameDir(String[] arguments) {
+        if (arguments != null) {
+            for (int i = 0; i < arguments.length - 1; i++) {
+                if ("--gameDir".equals(arguments[i]) && arguments[i + 1] != null && !arguments[i + 1].isBlank()) {
+                    return Path.of(arguments[i + 1]);
+                }
+            }
+        }
+        try {
+            return FMLPaths.GAMEDIR.get();
+        } catch (Throwable ignored) {
+            return Path.of("").toAbsolutePath();
+        }
     }
 
     private void probeGlVersionHidden() {

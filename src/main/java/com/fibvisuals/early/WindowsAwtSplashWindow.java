@@ -1,8 +1,13 @@
 package com.fibvisuals.early;
 
-import java.awt.BasicStroke;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import javax.imageio.ImageIO;
+import java.awt.AlphaComposite;
 import java.awt.Canvas;
 import java.awt.Color;
+import java.awt.Composite;
 import java.awt.Dimension;
 import java.awt.EventQueue;
 import java.awt.Font;
@@ -20,16 +25,24 @@ import java.awt.event.WindowAdapter;
 import java.awt.event.WindowEvent;
 import java.awt.font.TextAttribute;
 import java.awt.geom.AffineTransform;
-import java.awt.geom.Path2D;
-import java.awt.geom.RoundRectangle2D;
 import java.awt.image.BufferStrategy;
 import java.awt.image.BufferedImage;
+import java.io.File;
+import java.io.InputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
+import java.util.stream.Stream;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
 
 /**
  * Pure Java AWT hardware-double-buffered 60 FPS splash window for Windows Stage 1.
@@ -37,14 +50,17 @@ import java.util.function.Supplier;
  * main-thread FML/Mixin scanning, GLFW, OpenGL, and Ixeris — eliminating "(Not Responding)" freezes.
  *
  * Opening sequence:
- * 1. Black screen + crisp white MOJANG STUDIOS intro card (fade in -> hold -> fade out, ~2.9s).
+ * 1. Black screen + official vanilla MOJANG STUDIOS texture (loaded from Minecraft's own assets,
+ *    assembled from its 2x1 stacked 512x512 layout into the 4:1 horizontal white logo, fade in -> hold -> fade out).
  * 2. Cross-dissolve into FIB dark film-grain backdrop + crimson scramble/decrypt typography.
  */
 final class WindowsAwtSplashWindow {
+    private static final Logger LOGGER = LoggerFactory.getLogger("fibvisuals/early");
+    private static final String MOJANG_LOGO_ENTRY = "assets/minecraft/textures/gui/title/mojangstudios.png";
+
     record WindowGeometry(int x, int y, int width, int height, boolean maximized) {}
 
     private static final Color BG_BLACK = Color.BLACK;
-    private static final Color BG_DARK = new Color(12, 9, 11);
     private static final Color TEXT_WHITE = new Color(245, 242, 243);
     private static final Color TEXT_RED = new Color(255, 31, 31);
     private static final Color TEXT_SUB = new Color(184, 178, 184, 200);
@@ -62,6 +78,7 @@ final class WindowsAwtSplashWindow {
     private final AtomicBoolean running = new AtomicBoolean(true);
     private final long startNanos = System.nanoTime();
     private final BufferedImage[] grainTiles = new BufferedImage[8];
+    private final BufferedImage mojangLogo;
     private final String fontFamily;
 
     private Frame frame;
@@ -71,12 +88,167 @@ final class WindowsAwtSplashWindow {
     private float smoothProgress = 0.04f;
     private long lastFrameNanos = System.nanoTime();
 
-    WindowsAwtSplashWindow(int physicalWidth, int physicalHeight, ScrambleAnimator animator, Supplier<String> statusSupplier) {
+    WindowsAwtSplashWindow(int physicalWidth, int physicalHeight, Path gameDir, ScrambleAnimator animator, Supplier<String> statusSupplier) {
         this.animator = animator;
         this.statusSupplier = statusSupplier;
         this.fontFamily = pickBoldSansFamily();
+        this.mojangLogo = loadVanillaMojangLogo(gameDir);
         buildGrainTiles();
         createAndShow(physicalWidth, physicalHeight);
+    }
+
+    /**
+     * Loads Minecraft's official assets/minecraft/textures/gui/title/mojangstudios.png
+     * directly from classpath or vanilla client jars (e.g. client-*-extra.jar / version jar),
+     * and unfolds its stacked 512x512 layout (top half = left, bottom half = right) into the
+     * authentic 4:1 horizontal white Mojang Studios logo.
+     */
+    private static BufferedImage loadVanillaMojangLogo(Path gameDir) {
+        // 1. Try classloaders directly
+        try {
+            ClassLoader tccl = Thread.currentThread().getContextClassLoader();
+            if (tccl != null) {
+                try (InputStream is = tccl.getResourceAsStream(MOJANG_LOGO_ENTRY)) {
+                    BufferedImage img = decodeAndAssembleMojangLogo(is);
+                    if (img != null) {
+                        LOGGER.info("Loaded vanilla mojangstudios.png from context classloader");
+                        return img;
+                    }
+                }
+            }
+            try (InputStream is = ClassLoader.getSystemResourceAsStream(MOJANG_LOGO_ENTRY)) {
+                BufferedImage img = decodeAndAssembleMojangLogo(is);
+                if (img != null) {
+                    LOGGER.info("Loaded vanilla mojangstudios.png from system classloader");
+                    return img;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+
+        // 2. Collect candidate jar files from libraryDirectory, classpath, module path, and gameDir
+        List<Path> candidateJars = new ArrayList<>();
+        Set<Path> libRoots = new LinkedHashSet<>();
+
+        String libDirProp = System.getProperty("libraryDirectory");
+        if (libDirProp != null && !libDirProp.isBlank()) {
+            libRoots.add(Path.of(libDirProp));
+        }
+
+        // Infer .minecraft/libraries from gameDir (handles both .minecraft and .minecraft/versions/<pack>)
+        if (gameDir != null) {
+            Path cur = gameDir.toAbsolutePath().normalize();
+            for (int depth = 0; depth < 4 && cur != null; depth++) {
+                Path maybeLib = cur.resolve("libraries");
+                if (Files.isDirectory(maybeLib)) {
+                    libRoots.add(maybeLib);
+                }
+                cur = cur.getParent();
+            }
+        }
+
+        // Infer libraries root & direct jars from classpath / module path
+        for (String prop : new String[]{"java.class.path", "jdk.module.path"}) {
+            String cp = System.getProperty(prop, "");
+            for (String entry : cp.split(File.pathSeparator)) {
+                if (entry == null || entry.isBlank()) continue;
+                Path p = Path.of(entry);
+                String name = p.getFileName() != null ? p.getFileName().toString().toLowerCase() : "";
+                if (name.endsWith(".jar") && (name.contains("client") || name.contains("minecraft"))) {
+                    candidateJars.add(p);
+                }
+                String norm = entry.replace('\\', '/');
+                int idx = norm.indexOf("/libraries/");
+                if (idx > 0) {
+                    libRoots.add(Path.of(entry.substring(0, idx + "/libraries".length())));
+                }
+            }
+        }
+
+        // Search <libraries>/net/minecraft/client/** for client-*-extra.jar (holds vanilla assets) & other client jars
+        for (Path libRoot : libRoots) {
+            Path mcClientDir = libRoot.resolve("net").resolve("minecraft").resolve("client");
+            if (Files.isDirectory(mcClientDir)) {
+                try (Stream<Path> walk = Files.walk(mcClientDir, 3)) {
+                    walk.filter(Files::isRegularFile)
+                            .filter(p -> p.getFileName().toString().endsWith(".jar"))
+                            .sorted((a, b) -> {
+                                boolean ae = a.getFileName().toString().contains("extra");
+                                boolean be = b.getFileName().toString().contains("extra");
+                                return Boolean.compare(be, ae); // check -extra.jar first
+                            })
+                            .forEach(candidateJars::add);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+
+        // Also check direct version jars in gameDir (e.g. HMCL version-isolated <pack>.jar)
+        if (gameDir != null && Files.isDirectory(gameDir)) {
+            try (Stream<Path> list = Files.list(gameDir)) {
+                list.filter(Files::isRegularFile)
+                        .filter(p -> p.getFileName().toString().endsWith(".jar"))
+                        .forEach(candidateJars::add);
+            } catch (Throwable ignored) {
+            }
+        }
+
+        // Scan candidate jars for assets/minecraft/textures/gui/title/mojangstudios.png
+        Set<Path> visited = new LinkedHashSet<>();
+        for (Path jarPath : candidateJars) {
+            Path norm = jarPath.toAbsolutePath().normalize();
+            if (!visited.add(norm) || !Files.isRegularFile(norm)) continue;
+            try (ZipFile zip = new ZipFile(norm.toFile())) {
+                ZipEntry entry = zip.getEntry(MOJANG_LOGO_ENTRY);
+                if (entry != null) {
+                    try (InputStream is = zip.getInputStream(entry)) {
+                        BufferedImage img = decodeAndAssembleMojangLogo(is);
+                        if (img != null) {
+                            LOGGER.info("Loaded vanilla mojangstudios.png from {}", norm.getFileName());
+                            return img;
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+
+        LOGGER.warn("Could not locate vanilla mojangstudios.png during early startup; using clean text fallback");
+        return null;
+    }
+
+    /**
+     * Unfolds vanilla Minecraft's stacked 512x512 mojangstudios.png texture:
+     * top half (0, 0, w, h/2) -> left half; bottom half (0, h/2, w, h/2) -> right half.
+     * Matches vanilla LoadingOverlay#render UV blit geometry (120x60 + 120x60 -> 240x60, 4:1 ratio).
+     */
+    private static BufferedImage decodeAndAssembleMojangLogo(InputStream is) {
+        if (is == null) return null;
+        try {
+            BufferedImage raw = ImageIO.read(is);
+            if (raw == null) return null;
+            int rw = raw.getWidth();
+            int rh = raw.getHeight();
+            if (rw <= 0 || rh <= 0) return null;
+
+            // Already unfolded horizontal logo (e.g. custom resource pack)
+            if (rw >= rh * 2) {
+                return raw;
+            }
+
+            int halfH = rh / 2;
+            BufferedImage assembled = new BufferedImage(rw * 2, halfH, BufferedImage.TYPE_INT_ARGB);
+            Graphics2D g = assembled.createGraphics();
+            try {
+                g.drawImage(raw, 0, 0, rw, halfH, 0, 0, rw, halfH, null);
+                g.drawImage(raw, rw, 0, rw * 2, halfH, 0, halfH, rw, rh, null);
+            } finally {
+                g.dispose();
+            }
+            return assembled;
+        } catch (Throwable ignored) {
+            return null;
+        }
     }
 
     private void buildGrainTiles() {
@@ -207,9 +379,9 @@ final class WindowsAwtSplashWindow {
         g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
         g.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
         g.setRenderingHint(RenderingHints.KEY_FRACTIONALMETRICS, RenderingHints.VALUE_FRACTIONALMETRICS_ON);
-        g.setRenderingHint(RenderingHints.KEY_STROKE_CONTROL, RenderingHints.VALUE_STROKE_PURE);
+        g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BICUBIC);
 
-        // Phase A: Pure black background + white MOJANG STUDIOS intro fade-in / hold / fade-out
+        // Phase A: Pure black background + official white MOJANG STUDIOS intro fade-in / hold / fade-out
         if (timeSec < INTRO_FADE_OUT_END) {
             g.setColor(BG_BLACK);
             g.fillRect(0, 0, w, h);
@@ -342,72 +514,43 @@ final class WindowsAwtSplashWindow {
     }
 
     /**
-     * Draws a crisp, resolution-independent white MOJANG STUDIOS lockup centered on black.
+     * Draws the authentic vanilla Mojang Studios white logo centered on pure black,
+     * matching Minecraft's LoadingOverlay proportions (d0 = min(w * 0.75, h) * 0.25; 4:1 ratio).
      */
     private void paintMojangStudiosLogo(Graphics2D g, int w, int h, float alpha) {
+        if (mojangLogo != null) {
+            double d0 = Math.min(w * 0.75, (double) h) * 0.25;
+            double aspect = mojangLogo.getWidth() / (double) Math.max(1, mojangLogo.getHeight());
+            int drawH = Math.max(24, (int) Math.round(d0));
+            int drawW = Math.max(96, (int) Math.round(drawH * aspect));
+            if (drawW > w * 0.84) {
+                drawW = (int) Math.round(w * 0.84);
+                drawH = Math.max(20, (int) Math.round(drawW / aspect));
+            }
+            int x = (w - drawW) / 2;
+            int y = (h - drawH) / 2;
+
+            Composite oldComp = g.getComposite();
+            g.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, Math.max(0f, Math.min(1f, alpha))));
+            g.drawImage(mojangLogo, x, y, drawW, drawH, null);
+            g.setComposite(oldComp);
+            return;
+        }
+
+        // Clean text-only fallback if vanilla jar could not be located
         int a = clampByte(Math.round(alpha * 255f));
-        Color white = new Color(255, 255, 255, a);
-        Color subtleWhite = new Color(235, 235, 235, clampByte(Math.round(alpha * 220f)));
-
-        float unit = Math.max(24f, Math.min(62f, Math.min(w * 0.058f, h * 0.115f)));
-        float cx = w * 0.5f;
-        float cy = h * 0.5f;
-
-        // 1. Minimalist white Mojang "thing" emblem (geometric tilted capsule + split crest)
-        float iconSize = unit * 1.45f;
-        float iconX = cx - iconSize * 0.5f;
-        float iconY = cy - unit * 1.55f;
-
-        g.setColor(white);
-        float strokeW = Math.max(2.0f, iconSize * 0.11f);
-        g.setStroke(new BasicStroke(strokeW, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
-        // Outer rounded square frame
-        g.draw(new RoundRectangle2D.Float(iconX, iconY, iconSize, iconSize, iconSize * 0.24f, iconSize * 0.24f));
-
-        // Stylized inner Mojang geometric crest (diagonal ribbon + twin curls)
-        Path2D.Float crest = new Path2D.Float();
-        float ix = iconX + iconSize * 0.24f;
-        float iy = iconY + iconSize * 0.28f;
-        float iw = iconSize * 0.52f;
-        float ih = iconSize * 0.44f;
-        crest.moveTo(ix, iy + ih * 0.85f);
-        crest.lineTo(ix + iw * 0.22f, iy + ih * 0.15f);
-        crest.lineTo(ix + iw * 0.50f, iy + ih * 0.58f);
-        crest.lineTo(ix + iw * 0.78f, iy + ih * 0.15f);
-        crest.lineTo(ix + iw, iy + ih * 0.85f);
-        g.draw(crest);
-
-        // 2. Bold wide-tracked "MOJANG" wordmark
-        Map<TextAttribute, Object> mainAttrs = new HashMap<>();
-        mainAttrs.put(TextAttribute.FAMILY, fontFamily);
-        mainAttrs.put(TextAttribute.WEIGHT, TextAttribute.WEIGHT_EXTRABOLD);
-        mainAttrs.put(TextAttribute.SIZE, unit * 1.15f);
-        mainAttrs.put(TextAttribute.TRACKING, 0.22f);
-        Font mojangFont = Font.getFont(mainAttrs);
-
-        g.setFont(mojangFont);
-        FontMetrics mfm = g.getFontMetrics(mojangFont);
-        String mojangText = "MOJANG";
-        int mw = mfm.stringWidth(mojangText);
-        int mojangY = Math.round(cy + unit * 0.65f);
-        g.setColor(white);
-        g.drawString(mojangText, Math.round(cx - mw * 0.5f), mojangY);
-
-        // 3. Clean tracked "STUDIOS" subtitle
-        Map<TextAttribute, Object> subAttrs = new HashMap<>();
-        subAttrs.put(TextAttribute.FAMILY, fontFamily);
-        subAttrs.put(TextAttribute.WEIGHT, TextAttribute.WEIGHT_SEMIBOLD);
-        subAttrs.put(TextAttribute.SIZE, unit * 0.42f);
-        subAttrs.put(TextAttribute.TRACKING, 0.52f);
-        Font studiosFont = Font.getFont(subAttrs);
-
-        g.setFont(studiosFont);
-        FontMetrics sfm = g.getFontMetrics(studiosFont);
-        String studiosText = "STUDIOS";
-        int sw = sfm.stringWidth(studiosText);
-        int studiosY = Math.round(mojangY + unit * 0.72f);
-        g.setColor(subtleWhite);
-        g.drawString(studiosText, Math.round(cx - sw * 0.5f), studiosY);
+        float unit = Math.max(20f, Math.min(54f, w * 0.052f));
+        Map<TextAttribute, Object> attrs = new HashMap<>();
+        attrs.put(TextAttribute.FAMILY, fontFamily);
+        attrs.put(TextAttribute.WEIGHT, TextAttribute.WEIGHT_EXTRABOLD);
+        attrs.put(TextAttribute.SIZE, unit);
+        attrs.put(TextAttribute.TRACKING, 0.24f);
+        Font f = Font.getFont(attrs);
+        g.setFont(f);
+        FontMetrics fm = g.getFontMetrics(f);
+        String text = "MOJANG STUDIOS";
+        g.setColor(new Color(255, 255, 255, a));
+        g.drawString(text, (w - fm.stringWidth(text)) / 2, (h - fm.getHeight()) / 2 + fm.getAscent());
     }
 
     /**
