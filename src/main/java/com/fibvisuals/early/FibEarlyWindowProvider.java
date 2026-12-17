@@ -196,9 +196,9 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
         if (window != 0L) {
             updateFramebufferDimensions();
         } else if (awtSplash != null) {
-            int[] b = awtSplash.getWindowBounds();
-            fbWidthRef.set(b[2]);
-            fbHeightRef.set(b[3]);
+            WindowsAwtSplashWindow.WindowGeometry g = awtSplash.getWindowGeometry();
+            fbWidthRef.set(g.width());
+            fbHeightRef.set(g.height());
         }
         width.accept(fbWidthRef.get());
         height.accept(fbHeightRef.get());
@@ -209,9 +209,13 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
         handoffRequested.set(true);
 
         if (USE_WIN_AWT_RELAY) {
-            int[] bounds = awtSplash != null ? awtSplash.getWindowBounds() : new int[]{100, 100, 854, 480};
-            int targetW = width.getAsInt() > 0 ? width.getAsInt() : bounds[2];
-            int targetH = height.getAsInt() > 0 ? height.getAsInt() : bounds[3];
+            WindowsAwtSplashWindow.WindowGeometry geom = awtSplash != null
+                    ? awtSplash.getWindowGeometry()
+                    : new WindowsAwtSplashWindow.WindowGeometry(100, 100, 854, 480, false);
+            int fallbackW = width.getAsInt() > 0 ? width.getAsInt() : 854;
+            int fallbackH = height.getAsInt() > 0 ? height.getAsInt() : 480;
+            int targetW = geom.maximized() ? fallbackW : geom.width();
+            int targetH = geom.maximized() ? fallbackH : geom.height();
             String winTitle = title.get();
             if (winTitle == null || winTitle.isEmpty()) {
                 winTitle = "Fungal Infection : Blasphemy";
@@ -219,7 +223,7 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
 
             // Create the real Minecraft GLFW window invisibly on the exact thread Forge/Ixeris expects
             window = createGlfwWindow(targetW, targetH, winTitle, false);
-            glfwSetWindowPos(window, bounds[0], bounds[1]);
+            glfwSetWindowPos(window, geom.x(), geom.y());
             glfwMakeContextCurrent(window);
             GL.createCapabilities();
             updateFramebufferDimensions();
@@ -291,10 +295,20 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
         if (win != 0L) {
             try {
                 if (awtSplash != null) {
-                    int[] b = awtSplash.getWindowBounds();
-                    glfwSetWindowPos(win, b[0], b[1]);
+                    WindowsAwtSplashWindow.WindowGeometry g = awtSplash.getWindowGeometry();
+                    if (g.maximized()) {
+                        // Place inside the exact same monitor before maximizing so multi-monitor stays consistent
+                        glfwSetWindowPos(win, g.x() + 40, g.y() + 40);
+                        glfwShowWindow(win);
+                        glfwMaximizeWindow(win);
+                    } else {
+                        glfwSetWindowPos(win, g.x(), g.y());
+                        glfwSetWindowSize(win, g.width(), g.height());
+                        glfwShowWindow(win);
+                    }
+                } else {
+                    glfwShowWindow(win);
                 }
-                glfwShowWindow(win);
                 glfwFocusWindow(win);
             } catch (Throwable t) {
                 LOGGER.warn("Error revealing Minecraft window: {}", t.toString());
