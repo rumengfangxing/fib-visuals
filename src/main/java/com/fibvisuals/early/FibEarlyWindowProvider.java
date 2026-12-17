@@ -142,9 +142,10 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
         renderExecutor = Executors.newSingleThreadScheduledExecutor(r -> {
             Thread t = new Thread(r, "fibvisuals-early-render");
             t.setDaemon(true);
+            t.setPriority(Math.min(Thread.MAX_PRIORITY, Thread.NORM_PRIORITY + 1));
             return t;
         });
-        renderExecutor.scheduleWithFixedDelay(this::workerTick, 16L, 22L, TimeUnit.MILLISECONDS);
+        renderExecutor.scheduleWithFixedDelay(this::workerTick, 0L, 10L, TimeUnit.MILLISECONDS);
 
         LOGGER.info("Initialized fibvisuals early window (OpenGL {}) with async render thread", glVersion);
         return this::periodicTick;
@@ -169,6 +170,7 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
             if (!workerContextInitialized) {
                 glfwMakeContextCurrent(window);
                 GL.createCapabilities();
+                glfwSwapInterval(1);
                 workerContextInitialized = true;
             }
             if (handoffRequested.get()) {
@@ -466,12 +468,18 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
         List<ScrambleAnimator.GlyphFrame> frames = animator.sample(now);
         if (!frames.isEmpty()) {
             int count = Math.min(frames.size(), MAX_GLYPHS);
-            float totalW = 0f;
-            float tracking = 2.0f * scale;
+            float rawTotalW = 0f;
+            float rawTracking = 2.0f;
             for (int i = 0; i < count; i++) {
                 EarlyTextAtlas.Glyph g = atlasLarge.glyph(frames.get(i).ch());
-                totalW += (g.advance() * scale) + tracking;
+                rawTotalW += g.advance() + rawTracking;
             }
+            // Auto-fit long sentences/titles cleanly within 86% of framebuffer width
+            float maxLineW = fbWidth * 0.86f;
+            float fitScale = rawTotalW * scale > maxLineW ? (maxLineW / Math.max(1f, rawTotalW)) : scale;
+            float tracking = rawTracking * fitScale;
+            float totalW = rawTotalW * fitScale;
+            scale = fitScale;
             float startX = (fbWidth - totalW) * 0.5f;
             float startY = (fbHeight - atlasLarge.lineHeight() * scale) * 0.48f;
 
