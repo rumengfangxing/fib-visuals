@@ -150,7 +150,7 @@ public final class MenuSceneDefinition {
     /**
      * Default Scene #1: Crimson Quarantine Perimeter (菌染封锁线)
      * High-tension crimson fungal atmosphere, intimate close-up hero framing,
-     * two-handed tactical rifle stance (TaCZ M4A1 with crossbow fallback).
+     * single-handed tactical pistol stance (TaCZ Glock 17 with crossbow fallback).
      */
     public static MenuSceneDefinition defaultCrimsonPerimeter() {
         return new MenuSceneDefinition(
@@ -163,7 +163,7 @@ public final class MenuSceneDefinition {
                 42.0f, 0.24f,
                 0.68f, 1.00f, 0.15f,
                 160.0f, PlayerPose.STAND_TACTICAL,
-                "tacz:modern_kinetic_gun", "{GunId:\"tacz:glock_17\"}", "minecraft:crossbow", false,
+                "tacz:modern_kinetic_gun", "{GunId:\"tacz:glock_17\",GunDisplayId:\"tacz:glock_17_display\"}", "minecraft:crossbow", false,
                 "", "", "",
                 -0.85f, 2.20f, 0.75f, false,
                 0xE8242C, 0x090306, 0x22080E, 4.4f, 10.6f,
@@ -173,8 +173,8 @@ public final class MenuSceneDefinition {
 
     /**
      * Scene #2: Campfire Outpost (篝火营地)
-     * Warm amber wasteland refuge, close-up seated armed vigilance on spruce log
-     * beside real vanilla campfire flames (no fake cube glow).
+     * Warm amber wasteland refuge; player sits cleanly on top-front of the spruce log
+     * at (1, 1, 0) [top y=2.0, front edge z=1.0] with bent-knee legs hanging clear of the log.
      */
     public static MenuSceneDefinition defaultCampfireOutpost() {
         return new MenuSceneDefinition(
@@ -182,12 +182,12 @@ public final class MenuSceneDefinition {
                 "篝火营地",
                 null,
                 "campfire_outpost",
-                -1.05f, 2.65f, 3.65f,
-                0.55f, 2.20f, -0.15f,
+                -1.05f, 2.58f, 3.85f,
+                0.62f, 2.12f, 0.25f,
                 42.0f, 0.26f,
-                1.28f, 1.30f, -0.22f,
+                1.62f, 1.44f, 0.62f,
                 152.0f, PlayerPose.SIT_ARMED_CAMPFIRE,
-                "tacz:modern_kinetic_gun", "{GunId:\"tacz:glock_17\"}", "minecraft:iron_sword", false,
+                "tacz:modern_kinetic_gun", "{GunId:\"tacz:glock_17\",GunDisplayId:\"tacz:glock_17_display\"}", "minecraft:iron_sword", false,
                 "", "", "",
                 0.15f, 1.35f, 0.65f, true,
                 0xFF6B1A, 0x070508, 0x1A0C10, 4.8f, 11.2f,
@@ -211,7 +211,7 @@ public final class MenuSceneDefinition {
                 42.0f, 0.24f,
                 0.65f, 1.00f, 0.10f,
                 164.0f, PlayerPose.STAND_TACTICAL,
-                "tacz:modern_kinetic_gun", "{GunId:\"tacz:glock_17\"}", "minecraft:crossbow", false,
+                "tacz:modern_kinetic_gun", "{GunId:\"tacz:glock_17\",GunDisplayId:\"tacz:glock_17_display\"}", "minecraft:crossbow", false,
                 "", "", "",
                 -1.10f, 2.35f, 0.55f, false,
                 0x38D4E8, 0x04070C, 0x0E1822, 4.6f, 11.0f,
