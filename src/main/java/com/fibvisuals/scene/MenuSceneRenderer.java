@@ -69,6 +69,11 @@ public final class MenuSceneRenderer {
     private float smoothMouseY = 0.0f;
     private long lastTickNanos = System.nanoTime();
 
+    // Projected 2D GUI hitboxes for click-on-character interaction (updated every frame)
+    private boolean playerHitboxValid = false;
+    private float headMinX, headMaxX, headMinY, headMaxY;
+    private float bodyMinX, bodyMaxX, bodyMinY, bodyMaxY;
+
     private MenuSceneRenderer() {}
 
     public static MenuSceneRenderer get() {
@@ -107,6 +112,19 @@ public final class MenuSceneRenderer {
         activeIndex = (activeIndex + 1) % scenes.size();
         menuLightmapReady = false;
         buildActiveScene(mc != null ? mc.getResourceManager() : null);
+    }
+
+    public boolean handleClick(Minecraft mc, double mouseX, double mouseY) {
+        if (!playerHitboxValid) return false;
+        if (mouseX >= headMinX && mouseX <= headMaxX && mouseY >= headMinY && mouseY <= headMaxY) {
+            playerRenderer.onPlayerClicked(mc, true);
+            return true;
+        }
+        if (mouseX >= bodyMinX && mouseX <= bodyMaxX && mouseY >= bodyMinY && mouseY <= bodyMaxY) {
+            playerRenderer.onPlayerClicked(mc, false);
+            return true;
+        }
+        return false;
     }
 
     private void buildActiveScene(ResourceManager rm) {
@@ -280,6 +298,9 @@ public final class MenuSceneRenderer {
                 lightScreenY = (0.5f - ndcY * 0.5f) * height;
             }
 
+            // Project player head & body bounds into 2D GUI coordinates for click-on-character interaction
+            updatePlayerHitboxes(viewMat, proj, scene, width, height);
+
             PoseStack pose = new PoseStack();
             pose.last().pose().mul(viewMat);
             pose.last().normal().mul(new Matrix3f(viewMat));
@@ -341,6 +362,48 @@ public final class MenuSceneRenderer {
         // 3. Screen-Space Cinematic Lighting & Atmosphere Layer (soft bloom, vignette, left menu scrim)
         renderAtmosphericGrading(g, width, height, lightScreenX, lightScreenY, scene, flicker);
         return true;
+    }
+
+    private void updatePlayerHitboxes(Matrix4f viewMat, Matrix4f proj, MenuSceneDefinition scene, int width, int height) {
+        float px = scene.playerX();
+        float py = scene.playerY();
+        float pz = scene.playerZ();
+        boolean sitting = scene.playerPose() == MenuSceneDefinition.PlayerPose.SIT_ARMED_CAMPFIRE
+                || scene.playerPose() == MenuSceneDefinition.PlayerPose.SIT_REST;
+
+        float[] top = projectToGui(viewMat, proj, px, py + 1.88f, pz, width, height);
+        float[] neck = projectToGui(viewMat, proj, px, py + 1.38f, pz, width, height);
+        float[] bot = projectToGui(viewMat, proj, px, py + (sitting ? 0.35f : 0.08f), pz, width, height);
+        if (top == null || neck == null || bot == null) {
+            playerHitboxValid = false;
+            return;
+        }
+        float totalH = Math.max(24.0f, bot[1] - top[1]);
+        float headHalfW = totalH * 0.22f;
+        float bodyHalfW = totalH * 0.32f;
+        float cxHead = (top[0] + neck[0]) * 0.5f;
+        float cxBody = (neck[0] + bot[0]) * 0.5f;
+
+        headMinX = cxHead - headHalfW;
+        headMaxX = cxHead + headHalfW;
+        headMinY = top[1] - totalH * 0.04f;
+        headMaxY = neck[1];
+
+        bodyMinX = cxBody - bodyHalfW;
+        bodyMaxX = cxBody + bodyHalfW;
+        bodyMinY = neck[1];
+        bodyMaxY = bot[1] + totalH * 0.04f;
+        playerHitboxValid = true;
+    }
+
+    private static float[] projectToGui(Matrix4f viewMat, Matrix4f proj, float wx, float wy, float wz, int width, int height) {
+        Vector4f v = new Vector4f(wx, wy, wz, 1.0f);
+        viewMat.transform(v);
+        proj.transform(v);
+        if (v.w <= 0.01f) return null;
+        float sx = ((v.x / v.w) * 0.5f + 0.5f) * width;
+        float sy = (0.5f - (v.y / v.w) * 0.5f) * height;
+        return new float[]{sx, sy};
     }
 
     private void updateAndRenderVolumetrics(PoseStack pose, MenuSceneDefinition scene, float timeSec, float dt, float flicker) {

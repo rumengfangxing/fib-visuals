@@ -22,11 +22,14 @@ import net.minecraft.client.renderer.RenderType;
 import net.minecraft.client.renderer.texture.OverlayTexture;
 import net.minecraft.client.resources.DefaultPlayerSkin;
 import net.minecraft.client.resources.model.BakedModel;
+import net.minecraft.client.resources.sounds.SimpleSoundInstance;
 import net.minecraft.core.UUIDUtil;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.TagParser;
 import net.minecraft.resources.ResourceLocation;
+import net.minecraft.sounds.SoundEvent;
+import net.minecraft.sounds.SoundEvents;
 import net.minecraft.util.Mth;
 import net.minecraft.world.entity.HumanoidArm;
 import net.minecraft.world.item.Item;
@@ -47,12 +50,13 @@ import java.util.UUID;
  * Renders the local player's live skin at authentic adult vanilla 0.9375 proportions
  * (explicitly setting model.young = false) with:
  * - Pre-TitleScreen skin preloading (FMLClientSetupEvent / FMLLoadCompleteEvent)
- * - Articulated knee-joint leg bones (thigh + shin + matching pants overlay from live 64x64 skin UV)
- * - Three completely distinct scene stances + rich procedural hand/arm choreography (no head mouse-tracking)
+ * - Articulated knee-joint leg bones (6px thigh + 6px shin + 0.25f outer pants)
+ * - Articulated elbow-joint arm bones (6px upper arm + 6px forearm + 0.25f outer sleeves, wide & slim)
+ * - Restrained, heavy, cinematic idle stances (80% composed stillness + rare deliberate signature beat)
+ * - 6 click-on-character interactive reactions with annoyance escalation & tactical SFX (no subtitles)
  * - Hero-scaled direct TaCZ GunDisplayInstance + BedrockGunModel rendering on TitleScreen
  */
 public final class MenuPlayerRenderer {
-    // Shared static skin cache so FMLClientSetupEvent preload is immediately available on TitleScreen frame 1
     private static volatile boolean skinPreloadRequested = false;
     private static volatile ResourceLocation cachedSkinLocation;
     private static volatile boolean cachedSlimModel = false;
@@ -60,25 +64,127 @@ public final class MenuPlayerRenderer {
     // Hero scale multiplier so TaCZ pistols read crisply in 3D menu close-up
     private static final float TACZ_HERO_GUN_SCALE = 1.48f;
 
+    public enum ClickReaction {
+        NONE(0.0f),
+        WAVE_OFF(2.15f),       // 摆手嫌弃 ("别碰我")
+        POINT_CAMERA(2.35f),   // 伸手指镜头 ("你等着")
+        AIM_AT_CAMERA(2.55f),  // 狂戳终极警告: 举枪直指镜头
+        SALUTE(1.95f),         // 随性双指敬礼
+        FACEPALM_SIGH(2.10f),  // 抬手扶额轻叹
+        GUN_CHECK(1.95f);      // 利落检枪
+
+        final float durationSec;
+        ClickReaction(float durationSec) { this.durationSec = durationSec; }
+    }
+
+    private static final class ArticulatedArmRig {
+        final ModelPart root;
+        final ModelPart rightUpper;
+        final ModelPart rightForearm;
+        final ModelPart leftUpper;
+        final ModelPart leftForearm;
+        final boolean slim;
+
+        ArticulatedArmRig(boolean slim) {
+            this.slim = slim;
+            MeshDefinition mesh = new MeshDefinition();
+            PartDefinition rootDef = mesh.getRoot();
+            CubeDeformation sleeveDeform = new CubeDeformation(0.25f);
+            float w = slim ? 3.0f : 4.0f;
+            float rOffX = slim ? -2.0f : -3.0f;
+            float armY = slim ? 2.5f : 2.0f;
+
+            // Right arm: inner (40, 16) + outer sleeve (40, 32), split at elbow y=+4.0f (6px upper + 6px forearm)
+            PartDefinition rUp = rootDef.addOrReplaceChild("right_upper",
+                    CubeListBuilder.create().texOffs(40, 16).addBox(rOffX, -2.0f, -2.0f, w, 6.0f, 4.0f),
+                    PartPose.offset(-5.0f, armY, 0.0f));
+            rUp.addOrReplaceChild("right_upper_sleeve",
+                    CubeListBuilder.create().texOffs(40, 32).addBox(rOffX, -2.0f, -2.0f, w, 6.0f, 4.0f, sleeveDeform),
+                    PartPose.ZERO);
+
+            PartDefinition rFore = rUp.addOrReplaceChild("right_forearm",
+                    CubeListBuilder.create().texOffs(40, 22).addBox(rOffX, -0.25f, -2.0f, w, 6.0f, 4.0f),
+                    PartPose.offset(0.0f, 4.0f, 0.0f));
+            rFore.addOrReplaceChild("right_forearm_sleeve",
+                    CubeListBuilder.create().texOffs(40, 38).addBox(rOffX, -0.25f, -2.0f, w, 6.0f, 4.0f, sleeveDeform),
+                    PartPose.ZERO);
+
+            // Left arm: inner (32, 48) + outer sleeve (48, 48), split at elbow y=+4.0f (6px upper + 6px forearm)
+            PartDefinition lUp = rootDef.addOrReplaceChild("left_upper",
+                    CubeListBuilder.create().texOffs(32, 48).addBox(-1.0f, -2.0f, -2.0f, w, 6.0f, 4.0f),
+                    PartPose.offset(5.0f, armY, 0.0f));
+            lUp.addOrReplaceChild("left_upper_sleeve",
+                    CubeListBuilder.create().texOffs(48, 48).addBox(-1.0f, -2.0f, -2.0f, w, 6.0f, 4.0f, sleeveDeform),
+                    PartPose.ZERO);
+
+            PartDefinition lFore = lUp.addOrReplaceChild("left_forearm",
+                    CubeListBuilder.create().texOffs(32, 54).addBox(-1.0f, -0.25f, -2.0f, w, 6.0f, 4.0f),
+                    PartPose.offset(0.0f, 4.0f, 0.0f));
+            lFore.addOrReplaceChild("left_forearm_sleeve",
+                    CubeListBuilder.create().texOffs(48, 54).addBox(-1.0f, -0.25f, -2.0f, w, 6.0f, 4.0f, sleeveDeform),
+                    PartPose.ZERO);
+
+            this.root = LayerDefinition.create(mesh, 64, 64).bakeRoot();
+            this.rightUpper = root.getChild("right_upper");
+            this.rightForearm = rightUpper.getChild("right_forearm");
+            this.leftUpper = root.getChild("left_upper");
+            this.leftForearm = leftUpper.getChild("left_forearm");
+        }
+
+        void reset() {
+            float armY = slim ? 2.5f : 2.0f;
+            rightUpper.setPos(-5.0f, armY, 0.0f);
+            rightUpper.setRotation(0.0f, 0.0f, 0.0f);
+            rightForearm.setPos(0.0f, 4.0f, 0.0f);
+            rightForearm.setRotation(0.0f, 0.0f, 0.0f);
+            leftUpper.setPos(5.0f, armY, 0.0f);
+            leftUpper.setRotation(0.0f, 0.0f, 0.0f);
+            leftForearm.setPos(0.0f, 4.0f, 0.0f);
+            leftForearm.setRotation(0.0f, 0.0f, 0.0f);
+        }
+
+        void translateToHand(HumanoidArm arm, PoseStack poseStack) {
+            if (arm == HumanoidArm.RIGHT) {
+                rightUpper.translateAndRotate(poseStack);
+                rightForearm.translateAndRotate(poseStack);
+                if (slim) poseStack.translate(0.03125f, 0.0f, 0.0f);
+            } else {
+                leftUpper.translateAndRotate(poseStack);
+                leftForearm.translateAndRotate(poseStack);
+                if (slim) poseStack.translate(-0.03125f, 0.0f, 0.0f);
+            }
+            // Compensate the +4px (0.25 block) elbow child offset so wrist matches vanilla translateToHand exactly
+            poseStack.translate(0.0f, -0.25f, 0.0f);
+        }
+    }
+
     private PlayerModel<AbstractClientPlayer> wideModel;
     private PlayerModel<AbstractClientPlayer> slimPlayerModel;
 
-    // Articulated knee-joint leg rig (6px thigh + 6px shin + 0.25px outer pants layer)
+    // Articulated knee-joint leg rig
     private ModelPart articulatedLegsRoot;
     private ModelPart rightThigh;
     private ModelPart rightShin;
     private ModelPart leftThigh;
     private ModelPart leftShin;
 
+    // Articulated elbow-joint arm rigs (wide 4px & slim 3px)
+    private ArticulatedArmRig wideArms;
+    private ArticulatedArmRig slimArms;
+
+    // Click interaction state
+    private ClickReaction activeReaction = ClickReaction.NONE;
+    private float reactionStartTimeSec = -100.0f;
+    private float lastRenderTimeSec = 0.0f;
+    private float lastPokeTimeSec = -100.0f;
+    private int pokeStreak = 0;
+    private int calmClickCounter = 0;
+
     private final Map<String, ItemStack> itemCache = new HashMap<>();
     private final Map<String, Optional<DirectTaczModel>> directTaczCache = new HashMap<>();
     private final Set<String> failedCustomItems = new HashSet<>();
     private boolean loggedTaczProbe = false;
 
-    /**
-     * Direct TaCZ 3D Bedrock model handle resolved from ClientIndexManager.GUN_DISPLAY
-     * (already populated during client resource reload even when mc.level == null).
-     */
     private static final class DirectTaczModel {
         final ItemStack stack;
         final Object gunModel;
@@ -95,10 +201,6 @@ public final class MenuPlayerRenderer {
         }
     }
 
-    /**
-     * Invoked on the Render thread during FMLClientSetupEvent / FMLLoadCompleteEvent
-     * so vanilla SkinManager and CustomSkinLoader finish fetching before TitleScreen opens.
-     */
     public static void preloadLocalPlayerSkin() {
         Minecraft mc = Minecraft.getInstance();
         if (mc != null) {
@@ -138,6 +240,87 @@ public final class MenuPlayerRenderer {
         }
     }
 
+    /**
+     * Triggered when the user clicks on the 3D character in the main menu.
+     * Supports head vs body zone differentiation and consecutive-poke annoyance escalation.
+     */
+    public void onPlayerClicked(Minecraft mc, boolean headZone) {
+        float now = lastRenderTimeSec;
+        if (now - lastPokeTimeSec > 8.5f) {
+            pokeStreak = 0;
+        }
+        lastPokeTimeSec = now;
+        pokeStreak++;
+
+        ClickReaction chosen;
+        if (pokeStreak >= 6) {
+            chosen = ClickReaction.AIM_AT_CAMERA;
+            pokeStreak = 3; // keep slightly annoyed so next pokes stay spicy
+        } else if (pokeStreak == 5) {
+            chosen = ClickReaction.POINT_CAMERA;
+        } else if (pokeStreak >= 3) {
+            chosen = ClickReaction.WAVE_OFF;
+        } else {
+            // Calm first 1-2 clicks: zone-aware cool operator reactions
+            calmClickCounter++;
+            if (headZone) {
+                chosen = (calmClickCounter % 2 == 0) ? ClickReaction.SALUTE : ClickReaction.FACEPALM_SIGH;
+            } else {
+                chosen = (calmClickCounter % 2 == 0) ? ClickReaction.SALUTE : ClickReaction.GUN_CHECK;
+            }
+        }
+
+        activeReaction = chosen;
+        reactionStartTimeSec = now;
+        playReactionSound(mc, chosen);
+    }
+
+    private static void playReactionSound(Minecraft mc, ClickReaction reaction) {
+        if (mc == null || mc.getSoundManager() == null) return;
+        SoundEvent sound;
+        float pitch;
+        float vol;
+        switch (reaction) {
+            case AIM_AT_CAMERA -> {
+                sound = SoundEvents.CROSSBOW_LOADING_END;
+                pitch = 1.25f;
+                vol = 0.50f;
+            }
+            case GUN_CHECK -> {
+                sound = SoundEvents.CROSSBOW_QUICK_CHARGE_1;
+                pitch = 1.35f;
+                vol = 0.42f;
+            }
+            case POINT_CAMERA -> {
+                sound = SoundEvents.ARMOR_EQUIP_CHAIN;
+                pitch = 1.20f;
+                vol = 0.40f;
+            }
+            case WAVE_OFF -> {
+                sound = SoundEvents.ARMOR_EQUIP_LEATHER;
+                pitch = 1.15f;
+                vol = 0.42f;
+            }
+            case SALUTE -> {
+                sound = SoundEvents.ARMOR_EQUIP_LEATHER;
+                pitch = 1.30f;
+                vol = 0.36f;
+            }
+            case FACEPALM_SIGH -> {
+                sound = SoundEvents.ARMOR_EQUIP_GENERIC;
+                pitch = 0.88f;
+                vol = 0.34f;
+            }
+            default -> {
+                return;
+            }
+        }
+        try {
+            mc.getSoundManager().play(SimpleSoundInstance.forUI(sound, pitch, vol));
+        } catch (Throwable ignored) {
+        }
+    }
+
     public void ensureSkinAndModels(Minecraft mc) {
         if (mc == null) return;
         ensureSkinRequested(mc);
@@ -149,53 +332,54 @@ public final class MenuPlayerRenderer {
             slimPlayerModel.young = false;
         }
 
-        ensureArticulatedLegs();
+        ensureArticulatedLimbs();
     }
 
-    private void ensureArticulatedLegs() {
-        if (articulatedLegsRoot != null) return;
+    private void ensureArticulatedLimbs() {
+        if (articulatedLegsRoot == null) {
+            MeshDefinition mesh = new MeshDefinition();
+            PartDefinition root = mesh.getRoot();
+            CubeDeformation pantsDeform = new CubeDeformation(0.25f);
 
-        MeshDefinition mesh = new MeshDefinition();
-        PartDefinition root = mesh.getRoot();
-        CubeDeformation pantsDeform = new CubeDeformation(0.25f);
+            PartDefinition rThigh = root.addOrReplaceChild("right_thigh",
+                    CubeListBuilder.create().texOffs(0, 16).addBox(-2.0f, 0.0f, -2.0f, 4.0f, 6.0f, 4.0f),
+                    PartPose.offset(-1.9f, 12.0f, 0.0f));
+            rThigh.addOrReplaceChild("right_thigh_pants",
+                    CubeListBuilder.create().texOffs(0, 32).addBox(-2.0f, 0.0f, -2.0f, 4.0f, 6.0f, 4.0f, pantsDeform),
+                    PartPose.ZERO);
 
-        // Right leg: inner UV (0, 16) split into 6px thigh (0, 16) + 6px shin (0, 22);
-        // right_pants UV (0, 32) split into thigh (0, 32) + shin (0, 38).
-        PartDefinition rThigh = root.addOrReplaceChild("right_thigh",
-                CubeListBuilder.create().texOffs(0, 16).addBox(-2.0f, 0.0f, -2.0f, 4.0f, 6.0f, 4.0f),
-                PartPose.offset(-1.9f, 12.0f, 0.0f));
-        rThigh.addOrReplaceChild("right_thigh_pants",
-                CubeListBuilder.create().texOffs(0, 32).addBox(-2.0f, 0.0f, -2.0f, 4.0f, 6.0f, 4.0f, pantsDeform),
-                PartPose.ZERO);
+            PartDefinition rShin = rThigh.addOrReplaceChild("right_shin",
+                    CubeListBuilder.create().texOffs(0, 22).addBox(-2.0f, -0.25f, -2.0f, 4.0f, 6.0f, 4.0f),
+                    PartPose.offset(0.0f, 6.0f, 0.0f));
+            rShin.addOrReplaceChild("right_shin_pants",
+                    CubeListBuilder.create().texOffs(0, 38).addBox(-2.0f, -0.25f, -2.0f, 4.0f, 6.0f, 4.0f, pantsDeform),
+                    PartPose.ZERO);
 
-        PartDefinition rShin = rThigh.addOrReplaceChild("right_shin",
-                CubeListBuilder.create().texOffs(0, 22).addBox(-2.0f, -0.25f, -2.0f, 4.0f, 6.0f, 4.0f),
-                PartPose.offset(0.0f, 6.0f, 0.0f));
-        rShin.addOrReplaceChild("right_shin_pants",
-                CubeListBuilder.create().texOffs(0, 38).addBox(-2.0f, -0.25f, -2.0f, 4.0f, 6.0f, 4.0f, pantsDeform),
-                PartPose.ZERO);
+            PartDefinition lThigh = root.addOrReplaceChild("left_thigh",
+                    CubeListBuilder.create().texOffs(16, 48).addBox(-2.0f, 0.0f, -2.0f, 4.0f, 6.0f, 4.0f),
+                    PartPose.offset(1.9f, 12.0f, 0.0f));
+            lThigh.addOrReplaceChild("left_thigh_pants",
+                    CubeListBuilder.create().texOffs(0, 48).addBox(-2.0f, 0.0f, -2.0f, 4.0f, 6.0f, 4.0f, pantsDeform),
+                    PartPose.ZERO);
 
-        // Left leg: inner UV (16, 48) split into 6px thigh (16, 48) + 6px shin (16, 54);
-        // left_pants UV (0, 48) split into thigh (0, 48) + shin (0, 54).
-        PartDefinition lThigh = root.addOrReplaceChild("left_thigh",
-                CubeListBuilder.create().texOffs(16, 48).addBox(-2.0f, 0.0f, -2.0f, 4.0f, 6.0f, 4.0f),
-                PartPose.offset(1.9f, 12.0f, 0.0f));
-        lThigh.addOrReplaceChild("left_thigh_pants",
-                CubeListBuilder.create().texOffs(0, 48).addBox(-2.0f, 0.0f, -2.0f, 4.0f, 6.0f, 4.0f, pantsDeform),
-                PartPose.ZERO);
+            PartDefinition lShin = lThigh.addOrReplaceChild("left_shin",
+                    CubeListBuilder.create().texOffs(16, 54).addBox(-2.0f, -0.25f, -2.0f, 4.0f, 6.0f, 4.0f),
+                    PartPose.offset(0.0f, 6.0f, 0.0f));
+            lShin.addOrReplaceChild("left_shin_pants",
+                    CubeListBuilder.create().texOffs(0, 54).addBox(-2.0f, -0.25f, -2.0f, 4.0f, 6.0f, 4.0f, pantsDeform),
+                    PartPose.ZERO);
 
-        PartDefinition lShin = lThigh.addOrReplaceChild("left_shin",
-                CubeListBuilder.create().texOffs(16, 54).addBox(-2.0f, -0.25f, -2.0f, 4.0f, 6.0f, 4.0f),
-                PartPose.offset(0.0f, 6.0f, 0.0f));
-        lShin.addOrReplaceChild("left_shin_pants",
-                CubeListBuilder.create().texOffs(0, 54).addBox(-2.0f, -0.25f, -2.0f, 4.0f, 6.0f, 4.0f, pantsDeform),
-                PartPose.ZERO);
+            this.articulatedLegsRoot = LayerDefinition.create(mesh, 64, 64).bakeRoot();
+            this.rightThigh = articulatedLegsRoot.getChild("right_thigh");
+            this.rightShin = rightThigh.getChild("right_shin");
+            this.leftThigh = articulatedLegsRoot.getChild("left_thigh");
+            this.leftShin = leftThigh.getChild("left_shin");
+        }
 
-        this.articulatedLegsRoot = LayerDefinition.create(mesh, 64, 64).bakeRoot();
-        this.rightThigh = articulatedLegsRoot.getChild("right_thigh");
-        this.rightShin = rightThigh.getChild("right_shin");
-        this.leftThigh = articulatedLegsRoot.getChild("left_thigh");
-        this.leftShin = leftThigh.getChild("left_shin");
+        if (wideArms == null) {
+            wideArms = new ArticulatedArmRig(false);
+            slimArms = new ArticulatedArmRig(true);
+        }
     }
 
     public void invalidateModels() {
@@ -206,6 +390,8 @@ public final class MenuPlayerRenderer {
         rightShin = null;
         leftThigh = null;
         leftShin = null;
+        wideArms = null;
+        slimArms = null;
         itemCache.clear();
         directTaczCache.clear();
         failedCustomItems.clear();
@@ -222,27 +408,32 @@ public final class MenuPlayerRenderer {
             float normMouseY,
             int packedLight
     ) {
+        this.lastRenderTimeSec = timeSec;
         ensureSkinAndModels(mc);
         ResourceLocation skin = cachedSkinLocation;
-        PlayerModel<AbstractClientPlayer> model = cachedSlimModel ? slimPlayerModel : wideModel;
-        if (model == null || skin == null) return;
+        boolean slim = cachedSlimModel;
+        PlayerModel<AbstractClientPlayer> model = slim ? slimPlayerModel : wideModel;
+        ArticulatedArmRig arms = slim ? slimArms : wideArms;
+        if (model == null || skin == null || arms == null) return;
 
         // CRITICAL: EntityModel.young defaults to true in MC 1.20.1!
-        // Always force adult proportions (1.875 blocks tall) instead of 0.5x baby-zombie scale.
         model.young = false;
         model.riding = false;
         model.attackTime = 0.0f;
 
-        resetModelParts(model);
-        boolean useArticulatedLegs = applyPoseAndIdleAnimation(model, scene, timeSec);
+        resetModelParts(model, arms);
+        applyRestrainedPoseAndReaction(model, arms, scene, timeSec);
         syncOuterLayers(model);
 
-        if (useArticulatedLegs && articulatedLegsRoot != null) {
-            model.rightLeg.visible = false;
-            model.leftLeg.visible = false;
-            model.rightPants.visible = false;
-            model.leftPants.visible = false;
-        }
+        // Hide stiff vanilla limbs; render articulated knees & elbows instead
+        model.rightLeg.visible = false;
+        model.leftLeg.visible = false;
+        model.rightPants.visible = false;
+        model.leftPants.visible = false;
+        model.rightArm.visible = false;
+        model.leftArm.visible = false;
+        model.rightSleeve.visible = false;
+        model.leftSleeve.visible = false;
 
         poseStack.pushPose();
         poseStack.translate(scene.playerX(), scene.playerY(), scene.playerZ());
@@ -254,14 +445,15 @@ public final class MenuPlayerRenderer {
 
         VertexConsumer vc = bufferSource.getBuffer(RenderType.entityTranslucent(skin));
         model.renderToBuffer(poseStack, vc, packedLight, OverlayTexture.NO_OVERLAY, 1.0f, 1.0f, 1.0f, 1.0f);
-        if (useArticulatedLegs && articulatedLegsRoot != null) {
+        if (articulatedLegsRoot != null) {
             articulatedLegsRoot.render(poseStack, vc, packedLight, OverlayTexture.NO_OVERLAY, 1.0f, 1.0f, 1.0f, 1.0f);
         }
+        arms.root.render(poseStack, vc, packedLight, OverlayTexture.NO_OVERLAY, 1.0f, 1.0f, 1.0f, 1.0f);
 
-        // Render held weapons / equipment directly attached to hand bones
-        renderHeldItem(mc, model, poseStack, bufferSource, HumanoidArm.RIGHT,
+        // Render held weapons directly attached to articulated forearm wrists
+        renderHeldItem(mc, arms, poseStack, bufferSource, HumanoidArm.RIGHT,
                 scene.mainHandItem(), scene.mainHandNbt(), scene.mainHandFallback(), packedLight);
-        renderHeldItem(mc, model, poseStack, bufferSource, HumanoidArm.LEFT,
+        renderHeldItem(mc, arms, poseStack, bufferSource, HumanoidArm.LEFT,
                 scene.offHandItem(), scene.offHandNbt(), scene.offHandFallback(), packedLight);
 
         poseStack.popPose();
@@ -269,7 +461,7 @@ public final class MenuPlayerRenderer {
 
     private void renderHeldItem(
             Minecraft mc,
-            PlayerModel<AbstractClientPlayer> model,
+            ArticulatedArmRig arms,
             PoseStack poseStack,
             MultiBufferSource bufferSource,
             HumanoidArm arm,
@@ -285,19 +477,17 @@ public final class MenuPlayerRenderer {
         String cacheKey = itemId + "|" + snbt;
         boolean primaryFailed = failedCustomItems.contains(cacheKey);
 
-        // Path 1: Direct TaCZ BedrockGunModel rendering on TitleScreen
         if (!primaryFailed && isTaczGunId(itemId)) {
             Optional<DirectTaczModel> directOpt = directTaczCache.computeIfAbsent(cacheKey,
                     k -> resolveDirectTaczModel(itemId, snbt));
             if (directOpt.isPresent()) {
-                if (renderDirectTaczGun(directOpt.get(), model, poseStack, bufferSource, arm, packedLight, cacheKey)) {
+                if (renderDirectTaczGun(directOpt.get(), arms, poseStack, bufferSource, arm, packedLight, cacheKey)) {
                     return;
                 }
                 primaryFailed = true;
             }
         }
 
-        // Path 2: Standard vanilla / non-TaCZ item rendering (or fallback weapon if TaCZ gun unavailable)
         ItemStack stack = (primaryFailed || isTaczGunId(itemId))
                 ? resolveItemStack(fallbackId, "")
                 : resolveItemStack(itemId, snbt);
@@ -306,7 +496,6 @@ public final class MenuPlayerRenderer {
         }
         if (stack.isEmpty()) return;
 
-        // Guard against missing baked models (magenta/black checker cube)
         BakedModel baked = mc.getItemRenderer().getModel(stack, null, null, 0);
         if (baked == null || (!baked.isCustomRenderer() && baked == mc.getModelManager().getMissingModel())) {
             if (!primaryFailed) {
@@ -329,7 +518,7 @@ public final class MenuPlayerRenderer {
 
         poseStack.pushPose();
         try {
-            model.translateToHand(arm, poseStack);
+            arms.translateToHand(arm, poseStack);
             poseStack.mulPose(Axis.XP.rotationDegrees(-90.0f));
             poseStack.mulPose(Axis.YP.rotationDegrees(180.0f));
             poseStack.translate((isLeft ? -1 : 1) / 16.0f, 0.125f, -0.625f);
@@ -339,7 +528,7 @@ public final class MenuPlayerRenderer {
         } catch (Throwable t) {
             if (!primaryFailed) {
                 failedCustomItems.add(cacheKey);
-                FibVisuals.LOGGER.warn("Held item '{}' failed on TitleScreen (mc.level==null), falling back to '{}': {}",
+                FibVisuals.LOGGER.warn("Held item '{}' failed on TitleScreen, falling back to '{}': {}",
                         itemId, fallbackId, t.toString());
             }
         } finally {
@@ -484,13 +673,9 @@ public final class MenuPlayerRenderer {
         }
     }
 
-    /**
-     * Renders the resolved TaCZ BedrockGunModel directly in hand space using GunItemTransforms.apply(...)
-     * plus a 1.48x hero menu scale boost around the grip pivot so the pistol silhouette reads clearly.
-     */
     private boolean renderDirectTaczGun(
             DirectTaczModel direct,
-            PlayerModel<AbstractClientPlayer> model,
+            ArticulatedArmRig arms,
             PoseStack poseStack,
             MultiBufferSource bufferSource,
             HumanoidArm arm,
@@ -504,21 +689,18 @@ public final class MenuPlayerRenderer {
 
         poseStack.pushPose();
         try {
-            model.translateToHand(arm, poseStack);
+            arms.translateToHand(arm, poseStack);
             poseStack.mulPose(Axis.XP.rotationDegrees(-90.0f));
             poseStack.mulPose(Axis.YP.rotationDegrees(180.0f));
             poseStack.translate((isLeft ? -1 : 1) / 16.0f, 0.145f, -0.65f);
-            // Match ItemRenderer.render() pre-translation expected by GunItemTransforms.apply()
             poseStack.translate(-0.5f, -0.5f, -0.5f);
 
-            // Disable first-person hand rendering on the BedrockGunModel if supported
             try {
                 Method setRenderHand = direct.gunModel.getClass().getMethod("setRenderHand", boolean.class);
                 setRenderHand.invoke(direct.gunModel, false);
             } catch (Throwable ignored) {
             }
 
-            // Apply TaCZ's exact third-person hand origin & scale transform
             boolean appliedTransform = false;
             try {
                 Class<?> transformsCls = Class.forName("com.tacz.guns.client.renderer.item.GunItemTransforms");
@@ -536,7 +718,6 @@ public final class MenuPlayerRenderer {
                 poseStack.scale(-1.0f, -1.0f, 1.0f);
             }
 
-            // Hero close-up scale boost centered on TaCZ's grip pivot (0, 1.5, 0)
             poseStack.translate(0.0f, 1.5f, 0.0f);
             poseStack.scale(TACZ_HERO_GUN_SCALE, TACZ_HERO_GUN_SCALE, TACZ_HERO_GUN_SCALE);
             poseStack.translate(0.0f, -1.5f, 0.0f);
@@ -631,225 +812,288 @@ public final class MenuPlayerRenderer {
     }
 
     /**
-     * Applies 3 completely distinct scene stances + rich procedural hand/arm choreography.
-     * Head mouse-tracking is intentionally disabled so gaze stays cinematic and never jerks toward UI buttons.
-     *
-     * @return true when articulated bent-knee leg bones should be rendered in place of stiff vanilla legs.
+     * Composed, heavy, cinema-still idle stances (80% calm stillness + 1 deliberate signature beat every ~13s),
+     * blended cleanly into any active click-on-character reaction with articulated elbows & knees.
      */
-    private boolean applyPoseAndIdleAnimation(
+    private void applyRestrainedPoseAndReaction(
             PlayerModel<AbstractClientPlayer> m,
+            ArticulatedArmRig arms,
             MenuSceneDefinition scene,
             float t
     ) {
-        // Layer 1: Natural asymmetric human breathing (~3.4s period)
-        float breathPhase = t * 1.85f;
-        float breath = Mth.sin(breathPhase) + 0.22f * Mth.sin(breathPhase * 2.0f - 0.5f);
-        float breathChest = breath * 0.85f;
+        // Calm, deep breathing (~4.4s period) — subtle composure, zero fidgeting
+        float breath = Mth.sin(t * 1.42f);
+        float armBaseY = arms.slim ? 2.5f : 2.0f;
 
-        // Layer 2: Slow organic weight shift (~9.2s coprime rhythm)
-        float weightShift = Mth.sin(t * 0.68f);
-        float secondarySway = Mth.cos(t * 0.43f + 0.7f);
-
-        // Layer 3: Multi-beat non-repeating choreography across coprime cycles (7.8s, 10.7s, 13.4s)
-        float cycleScan = (t % 7.8f) / 7.8f;
-        float cycleAction = (t % 10.7f) / 10.7f;
-        float cycleGesture = (t % 13.4f) / 13.4f;
-
-        float lookLeftPulse = smoothPulse(cycleScan, 0.08f, 0.28f, 0.46f);
-        float lookRightPulse = smoothPulse(cycleScan, 0.56f, 0.74f, 0.92f);
-        float actionBeatA = smoothPulse(cycleAction, 0.14f, 0.34f, 0.56f);
-        float actionBeatB = smoothPulse(cycleAction, 0.62f, 0.78f, 0.94f);
-        float gestureBeat = smoothPulse(cycleGesture, 0.22f, 0.45f, 0.70f);
-
-        boolean twoHanded = scene.twoHanded();
-
+        // 1. Base composed stance per scene (each with ONLY 1 rare, deliberate signature beat)
         switch (scene.playerPose()) {
             case STAND_TACTICAL -> {
-                // === SCENE 1: TWO-HANDED TACTICAL PISTOL WEAVER / SIGHT-CHECK STANCE ===
-                // actionBeatA = raise pistol into crisp high-ready sight alignment & sweep
-                // actionBeatB = tilt pistol inward to inspect slide/chamber while off-hand checks mag/grip
-                float bodyDrop = Mth.clamp(breathChest * 0.18f + Math.abs(weightShift) * 0.14f + actionBeatA * 0.18f, -0.20f, 0.45f);
-                m.body.y = bodyDrop;
-                m.body.yRot = -0.22f + weightShift * 0.06f + (lookRightPulse - lookLeftPulse) * 0.08f;
-                m.body.xRot = 0.06f + breathChest * 0.036f + actionBeatA * 0.04f;
-                m.body.zRot = weightShift * 0.030f;
+                // === SCENE 1: COMPOSED TWO-HANDED BENT-ELBOW LOW-READY ===
+                // Rare deliberate beat every 13.5s: brief crisp sight-aim hold (1.1s), then back to calm low-ready
+                float sigCycle = (t % 13.5f) / 13.5f;
+                float aimBeat = smoothHold(sigCycle, 0.36f, 0.44f, 0.54f, 0.62f);
 
-                float scanYaw = (lookLeftPulse * -0.34f) + (lookRightPulse * 0.30f) - (actionBeatB * 0.14f);
-                float scanPitch = (lookLeftPulse * -0.04f) + (lookRightPulse * 0.03f) + (actionBeatB * 0.18f) - (actionBeatA * 0.05f);
-                float headTilt = (lookLeftPulse * -0.075f) + (lookRightPulse * 0.065f)
-                        + (actionBeatA * 0.09f) + (actionBeatB * 0.06f);
+                m.body.y = breath * 0.08f;
+                m.body.yRot = -0.22f;
+                m.body.xRot = 0.05f + breath * 0.016f + aimBeat * 0.03f;
+                m.body.zRot = 0.0f;
 
-                m.head.y = bodyDrop - breathChest * 0.08f;
-                m.head.yRot = 0.14f + scanYaw;
-                m.head.xRot = 0.02f - breathChest * 0.022f + scanPitch;
-                m.head.zRot = headTilt;
+                m.head.y = breath * 0.05f;
+                m.head.yRot = 0.16f - aimBeat * 0.08f;
+                m.head.xRot = 0.05f - breath * 0.010f - aimBeat * 0.05f;
+                m.head.zRot = aimBeat * 0.06f;
 
-                // Braced combat stance with active weight-transfer knee flex
-                if (rightThigh != null) {
-                    float flexL = 0.22f + Math.max(0.0f, weightShift) * 0.09f + actionBeatA * 0.08f;
-                    float flexR = 0.16f + Math.max(0.0f, -weightShift) * 0.09f + actionBeatA * 0.06f;
+                // Grounded tactical stance with subtle bent knees
+                leftThigh.setPos(1.9f, 12.0f, 0.0f);
+                leftThigh.setRotation(-0.22f, -0.16f, -0.05f);
+                leftShin.setRotation(0.20f, 0.0f, 0.0f);
 
-                    leftThigh.setPos(1.9f, 12.0f + bodyDrop * 0.45f, 0.0f);
-                    leftThigh.setRotation(-0.24f - flexL * 0.35f, -0.18f, -0.06f);
-                    leftShin.setRotation(flexL, 0.0f, 0.0f);
+                rightThigh.setPos(-1.9f, 12.0f, 0.0f);
+                rightThigh.setRotation(0.10f, 0.18f, 0.05f);
+                rightShin.setRotation(0.14f, 0.0f, 0.0f);
 
-                    rightThigh.setPos(-1.9f, 12.0f + bodyDrop * 0.45f, 0.0f);
-                    rightThigh.setRotation(0.12f - flexR * 0.25f, 0.20f, 0.06f);
-                    rightShin.setRotation(flexR, 0.0f, 0.0f);
-                }
+                // Articulated bent-elbow two-handed pistol grip (no stiff straight sticks!)
+                arms.rightUpper.setPos(-5.0f, armBaseY + breath * 0.10f, 0.0f);
+                arms.rightUpper.setRotation(-0.32f - aimBeat * 0.42f, -0.14f, 0.14f);
+                arms.rightForearm.setRotation(-0.68f - aimBeat * 0.24f, -0.10f, 0.0f);
 
-                if (twoHanded) {
-                    float sweepYaw = (lookRightPulse * 0.16f) - (lookLeftPulse * 0.14f);
-                    m.rightArm.y = 2.0f + bodyDrop + breathChest * 0.22f - actionBeatA * 0.25f;
-                    m.leftArm.y = 2.0f + bodyDrop + breathChest * 0.22f - actionBeatA * 0.22f;
-
-                    // Right arm: low-ready -> lifts smoothly into aimed sightline (actionBeatA) -> tilts inward for slide check (actionBeatB)
-                    m.rightArm.xRot = -0.92f + breathChest * 0.042f - actionBeatA * 0.46f - actionBeatB * 0.24f;
-                    m.rightArm.yRot = -0.18f + sweepYaw - actionBeatA * 0.08f - actionBeatB * 0.22f;
-                    m.rightArm.zRot = 0.10f + breathChest * 0.024f + actionBeatB * 0.28f;
-
-                    // Left support hand: cups pistol grip during aim, drops slightly to check mag/belt during actionBeatB
-                    m.leftArm.xRot = -0.96f + breathChest * 0.038f - actionBeatA * 0.44f + actionBeatB * 0.42f;
-                    m.leftArm.yRot = 0.56f + sweepYaw * 0.8f + actionBeatA * 0.08f - actionBeatB * 0.32f;
-                    m.leftArm.zRot = -0.06f - breathChest * 0.020f - actionBeatB * 0.16f;
-                } else {
-                    m.rightArm.y = 2.0f + bodyDrop + breathChest * 0.24f;
-                    m.leftArm.y = 2.0f + bodyDrop + breathChest * 0.20f;
-
-                    m.rightArm.xRot = -0.78f + breathChest * 0.048f - actionBeatA * 0.36f - actionBeatB * 0.20f;
-                    m.rightArm.yRot = 0.16f + weightShift * 0.05f - actionBeatB * 0.22f;
-                    m.rightArm.zRot = 0.16f + breathChest * 0.030f + actionBeatB * 0.24f;
-
-                    m.leftArm.xRot = -0.18f - breathChest * 0.038f - gestureBeat * 0.32f;
-                    m.leftArm.yRot = -0.12f + gestureBeat * 0.20f;
-                    m.leftArm.zRot = -0.16f - breathChest * 0.030f;
-                }
-                return rightThigh != null;
+                arms.leftUpper.setPos(5.0f, armBaseY + breath * 0.10f, 0.0f);
+                arms.leftUpper.setRotation(-0.36f - aimBeat * 0.40f, 0.38f, -0.10f);
+                arms.leftForearm.setRotation(-0.74f - aimBeat * 0.22f, 0.34f, 0.0f);
             }
             case SIT_ARMED_CAMPFIRE -> {
-                // === SCENE 2: RELAXED BENT-KNEE SITTING BY CAMPFIRE ===
-                // gestureBeat = left hand reaches out to warm by the campfire flames, hovers gently, then rests back on log
-                // actionBeatA = right hand lifts pistol off knee, tilts sideways to inspect slide/chamber, then lowers
-                float leanForward = Mth.sin(t * 0.55f) * 0.045f + gestureBeat * 0.075f + actionBeatA * 0.035f;
-                float bodyRise = breathChest * 0.16f;
-                m.body.y = bodyRise;
-                m.body.xRot = 0.06f + leanForward + breathChest * 0.034f;
-                m.body.yRot = -0.10f + weightShift * 0.055f + gestureBeat * 0.08f;
-                m.body.zRot = secondarySway * 0.028f - gestureBeat * 0.03f;
+                // === SCENE 2: CINEMA-STILL BENT-ELBOW SITTING BY CAMPFIRE ===
+                // Rare deliberate beat every 14.0s: calm slow glance up into the dark perimeter, then back to fire
+                float sigCycle = (t % 14.0f) / 14.0f;
+                float watchBeat = smoothHold(sigCycle, 0.40f, 0.48f, 0.58f, 0.68f);
 
-                float fireGlancePitch = lookLeftPulse * 0.16f - lookRightPulse * 0.06f + actionBeatA * 0.18f + gestureBeat * 0.12f;
-                float scanYaw = (lookLeftPulse * -0.22f) + (lookRightPulse * 0.30f) - (actionBeatA * 0.14f) + (gestureBeat * 0.12f);
-                float headTilt = (lookLeftPulse * 0.065f) + (lookRightPulse * -0.075f) + (actionBeatA * -0.08f) + secondarySway * 0.030f;
+                m.body.y = breath * 0.07f;
+                m.body.xRot = 0.08f + breath * 0.016f - watchBeat * 0.04f;
+                m.body.yRot = -0.08f + watchBeat * 0.06f;
+                m.body.zRot = 0.0f;
 
-                m.head.y = 0.08f + bodyRise - breathChest * 0.06f;
-                m.head.yRot = 0.08f + scanYaw;
-                m.head.xRot = 0.05f + fireGlancePitch - breathChest * 0.020f;
-                m.head.zRot = headTilt;
+                m.head.y = 0.08f + breath * 0.05f;
+                m.head.yRot = 0.06f + watchBeat * 0.26f;
+                m.head.xRot = 0.12f - breath * 0.010f - watchBeat * 0.16f;
+                m.head.zRot = -watchBeat * 0.05f;
 
-                if (rightThigh != null) {
-                    rightThigh.setPos(-2.0f, 11.8f, 0.0f);
-                    rightThigh.setRotation(-1.52f + breathChest * 0.015f, 0.22f, 0.05f);
-                    rightShin.setRotation(1.45f - breathChest * 0.015f, 0.0f, 0.0f);
+                // Clean log-edge seated knees (zero clipping, zero restless leg swinging)
+                rightThigh.setPos(-2.0f, 11.8f, 0.0f);
+                rightThigh.setRotation(-1.52f, 0.22f, 0.05f);
+                rightShin.setRotation(1.45f, 0.0f, 0.0f);
 
-                    float footSwing = Mth.sin(t * 1.35f) * 0.12f + Mth.sin(t * 0.62f) * 0.05f;
-                    leftThigh.setPos(2.0f, 12.0f, 0.0f);
-                    leftThigh.setRotation(-1.32f + footSwing * 0.14f, -0.26f, -0.08f);
-                    leftShin.setRotation(0.95f + footSwing, 0.0f, 0.0f);
-                }
+                leftThigh.setPos(2.0f, 12.0f, 0.0f);
+                leftThigh.setRotation(-1.34f, -0.26f, -0.08f);
+                leftShin.setRotation(0.98f, 0.0f, 0.0f);
 
-                m.rightArm.y = 2.0f + bodyRise + breathChest * 0.22f - actionBeatA * 0.22f;
-                m.leftArm.y = 2.0f + bodyRise + breathChest * 0.18f;
+                // Right arm: upper arm down-forward, forearm bent casually resting across raised knee with pistol
+                arms.rightUpper.setPos(-5.0f, armBaseY + breath * 0.09f, 0.0f);
+                arms.rightUpper.setRotation(-0.24f, 0.12f, 0.16f);
+                arms.rightForearm.setRotation(-0.52f + breath * 0.015f, 0.12f, 0.06f);
 
-                // Right arm: rests on knee -> smoothly raises & tilts Glock sideways to inspect (actionBeatA)
-                m.rightArm.xRot = -0.62f + breathChest * 0.042f - actionBeatA * 0.56f;
-                m.rightArm.yRot = 0.22f - actionBeatA * 0.36f + weightShift * 0.04f;
-                m.rightArm.zRot = 0.20f + breathChest * 0.026f + actionBeatA * 0.34f;
-
-                // Left arm: casually braced on log -> reaches forward toward campfire to warm hand (gestureBeat)
-                float warmHover = Mth.sin(t * 3.2f) * 0.055f * gestureBeat;
-                m.leftArm.xRot = -0.26f + leanForward * 0.4f + breathChest * 0.030f - gestureBeat * 0.72f + warmHover;
-                m.leftArm.yRot = -0.18f + secondarySway * 0.05f + gestureBeat * 0.42f;
-                m.leftArm.zRot = -0.24f - breathChest * 0.025f + gestureBeat * 0.16f;
-                return rightThigh != null;
+                // Left arm: relaxed elbow bent back/down resting calmly on the spruce log
+                arms.leftUpper.setPos(5.0f, armBaseY + breath * 0.08f, 0.0f);
+                arms.leftUpper.setRotation(-0.08f, -0.14f, -0.20f);
+                arms.leftForearm.setRotation(-0.34f, 0.08f, 0.08f);
             }
             case STAND_WATCH -> {
-                // === SCENE 3: HIGH-PORT / TEMPLE-INDEX SPEC-OPS SENTRY STANCE ===
-                // Completely distinct silhouette from Scene #1:
-                // - Right hand holds pistol up at shoulder/chest high-port (barrel angled cleanly up-forward)
-                // - Left hand rests near hip/belt and periodically raises to check shoulder/collar comms radio (gestureBeat)
-                // - Asymmetric relaxed weight-bearing stance with bent right knee
-                float bodyDrop = breathChest * 0.16f + Math.abs(weightShift) * 0.10f;
-                m.body.y = bodyDrop;
-                m.body.xRot = 0.02f + breathChest * 0.032f - actionBeatB * 0.03f;
-                m.body.yRot = 0.18f + weightShift * 0.065f;
-                m.body.zRot = -0.035f + weightShift * 0.035f;
+                // === SCENE 3: COOL SPEC-OPS BENT-ELBOW HIGH-PORT SENTRY ===
+                // Rare deliberate beat every 13.0s: slow calm corridor glance, then back to dead-center
+                float sigCycle = (t % 13.0f) / 13.0f;
+                float glanceBeat = smoothHold(sigCycle, 0.42f, 0.50f, 0.58f, 0.66f);
 
-                // Articulated asymmetric sentry legs (weight on left leg, right leg stepped slightly out & relaxed)
-                if (rightThigh != null) {
-                    leftThigh.setPos(1.9f, 12.0f + bodyDrop * 0.4f, 0.0f);
-                    leftThigh.setRotation(-0.04f, -0.08f, -0.04f);
-                    leftShin.setRotation(0.06f + Math.max(0.0f, weightShift) * 0.05f, 0.0f, 0.0f);
+                m.body.y = breath * 0.07f;
+                m.body.xRot = 0.02f + breath * 0.015f;
+                m.body.yRot = 0.20f;
+                m.body.zRot = -0.03f;
 
-                    rightThigh.setPos(-1.9f, 12.0f + bodyDrop * 0.4f, 0.0f);
-                    rightThigh.setRotation(-0.26f + weightShift * 0.04f, 0.24f, 0.10f);
-                    rightShin.setRotation(0.32f - weightShift * 0.04f, 0.0f, 0.0f);
-                }
+                m.head.y = breath * 0.05f;
+                m.head.yRot = -0.16f - glanceBeat * 0.24f;
+                m.head.xRot = 0.01f - breath * 0.010f;
+                m.head.zRot = glanceBeat * 0.045f;
 
-                // Right arm: iconic high-port shoulder-index pistol hold -> occasionally lowers into ready sweep (actionBeatA)
-                m.rightArm.y = 2.0f + bodyDrop + breathChest * 0.22f - (1.0f - actionBeatA) * 0.15f;
-                m.rightArm.xRot = -1.62f + breathChest * 0.045f + actionBeatA * 0.72f - actionBeatB * 0.14f;
-                m.rightArm.yRot = 0.24f - actionBeatA * 0.20f + weightShift * 0.04f;
-                m.rightArm.zRot = 0.28f + breathChest * 0.028f - actionBeatA * 0.14f;
+                // Asymmetric relaxed weight-bearing stance
+                leftThigh.setPos(1.9f, 12.0f, 0.0f);
+                leftThigh.setRotation(-0.04f, -0.08f, -0.04f);
+                leftShin.setRotation(0.06f, 0.0f, 0.0f);
 
-                // Left arm: relaxed at hip/belt -> periodically raises to touch collar/shoulder radio (gestureBeat)
-                m.leftArm.y = 2.0f + bodyDrop + breathChest * 0.18f;
-                m.leftArm.xRot = -0.22f - breathChest * 0.032f - gestureBeat * 1.42f + secondarySway * 0.04f;
-                m.leftArm.yRot = -0.14f + gestureBeat * 0.68f;
-                m.leftArm.zRot = -0.26f - breathChest * 0.026f + gestureBeat * 0.36f;
+                rightThigh.setPos(-1.9f, 12.0f, 0.0f);
+                rightThigh.setRotation(-0.24f, 0.22f, 0.09f);
+                rightShin.setRotation(0.28f, 0.0f, 0.0f);
 
-                // Head: calm sentry surveillance + slight nod during radio check (gestureBeat)
-                float radioNod = Mth.sin(gestureBeat * Mth.PI * 2.0f) * 0.07f * gestureBeat;
-                float scanYaw = (lookLeftPulse * -0.32f) + (lookRightPulse * 0.28f) + (gestureBeat * -0.14f);
-                m.head.y = bodyDrop - breathChest * 0.06f;
-                m.head.yRot = -0.14f + scanYaw;
-                m.head.xRot = -0.02f - breathChest * 0.020f + radioNod + actionBeatA * 0.06f;
-                m.head.zRot = (lookLeftPulse * -0.065f) + (lookRightPulse * 0.065f) + (gestureBeat * 0.09f);
-                return rightThigh != null;
+                // Right arm: authentic bent-elbow high-port (upper arm tucked near ribs, forearm bent up at chest/shoulder!)
+                arms.rightUpper.setPos(-5.0f, armBaseY + breath * 0.09f, 0.0f);
+                arms.rightUpper.setRotation(-0.28f, 0.14f, 0.16f);
+                arms.rightForearm.setRotation(-1.38f + breath * 0.018f, 0.10f, 0.08f);
+
+                // Left arm: cool relaxed hand resting on belt/hip with bent elbow
+                arms.leftUpper.setPos(5.0f, armBaseY + breath * 0.08f, 0.0f);
+                arms.leftUpper.setRotation(0.14f, -0.16f, -0.24f);
+                arms.leftForearm.setRotation(-0.72f, 0.26f, 0.12f);
             }
             case SIT_REST -> {
-                float bodyRise = breathChest * 0.16f;
-                m.body.y = bodyRise;
-                m.body.xRot = 0.08f + breathChest * 0.036f + secondarySway * 0.03f;
-                m.body.yRot = weightShift * 0.045f;
-                m.head.y = 0.12f + bodyRise - breathChest * 0.06f;
+                m.body.y = breath * 0.07f;
+                m.body.xRot = 0.08f + breath * 0.016f;
+                m.head.y = 0.10f + breath * 0.05f;
+                m.head.xRot = 0.10f - breath * 0.010f;
 
-                if (rightThigh != null) {
-                    rightThigh.setPos(-2.0f, 11.9f, 0.0f);
-                    rightThigh.setRotation(-1.50f, 0.24f, 0.05f);
-                    rightShin.setRotation(1.40f, 0.0f, 0.0f);
+                rightThigh.setPos(-2.0f, 11.9f, 0.0f);
+                rightThigh.setRotation(-1.50f, 0.24f, 0.05f);
+                rightShin.setRotation(1.40f, 0.0f, 0.0f);
 
-                    float footSwing = Mth.sin(t * 1.15f) * 0.10f;
-                    leftThigh.setPos(2.0f, 12.0f, 0.0f);
-                    leftThigh.setRotation(-1.30f + footSwing * 0.12f, -0.26f, -0.08f);
-                    leftShin.setRotation(0.96f + footSwing, 0.0f, 0.0f);
-                }
+                leftThigh.setPos(2.0f, 12.0f, 0.0f);
+                leftThigh.setRotation(-1.32f, -0.26f, -0.08f);
+                leftShin.setRotation(0.96f, 0.0f, 0.0f);
 
-                m.rightArm.y = 2.0f + bodyRise + breathChest * 0.20f;
-                m.leftArm.y = 2.0f + bodyRise + breathChest * 0.20f;
-                m.rightArm.xRot = -0.36f + breathChest * 0.036f - actionBeatA * 0.24f;
-                m.rightArm.yRot = 0.14f;
-                m.rightArm.zRot = 0.16f + breathChest * 0.022f;
-                m.leftArm.xRot = -0.38f + breathChest * 0.036f - gestureBeat * 0.28f;
-                m.leftArm.yRot = -0.14f;
-                m.leftArm.zRot = -0.16f - breathChest * 0.022f;
+                arms.rightUpper.setPos(-5.0f, armBaseY + breath * 0.08f, 0.0f);
+                arms.rightUpper.setRotation(-0.18f, 0.10f, 0.14f);
+                arms.rightForearm.setRotation(-0.46f, 0.10f, 0.0f);
 
-                m.head.yRot = (lookRightPulse * 0.24f) - (lookLeftPulse * 0.20f);
-                m.head.xRot = 0.10f - breathChest * 0.020f;
-                m.head.zRot = (lookRightPulse * -0.06f) + (lookLeftPulse * 0.05f);
-                return rightThigh != null;
+                arms.leftUpper.setPos(5.0f, armBaseY + breath * 0.08f, 0.0f);
+                arms.leftUpper.setRotation(-0.18f, -0.10f, -0.14f);
+                arms.leftForearm.setRotation(-0.46f, -0.10f, 0.0f);
             }
         }
-        return false;
+
+        // 2. Overlay active click-on-character reaction with smooth ease-in / hold / ease-out
+        if (activeReaction != ClickReaction.NONE) {
+            float elapsed = t - reactionStartTimeSec;
+            float dur = activeReaction.durationSec;
+            if (elapsed < 0.0f || elapsed >= dur) {
+                activeReaction = ClickReaction.NONE;
+            } else {
+                float u = elapsed / dur;
+                applyClickReactionOverlay(m, arms, activeReaction, u);
+            }
+        }
+    }
+
+    private void applyClickReactionOverlay(
+            PlayerModel<AbstractClientPlayer> m,
+            ArticulatedArmRig arms,
+            ClickReaction reaction,
+            float u
+    ) {
+        switch (reaction) {
+            case WAVE_OFF -> {
+                // 摆手嫌弃 ("别碰我"): raise bent left arm across chest, crisp 2-beat horizontal dismissive wave
+                float env = smoothHold(u, 0.0f, 0.18f, 0.78f, 1.0f);
+                float wave = Mth.sin(Mth.clamp((u - 0.16f) / 0.62f, 0.0f, 1.0f) * Mth.PI * 3.0f);
+
+                m.head.yRot = Mth.lerp(env, m.head.yRot, -0.26f);
+                m.head.zRot = Mth.lerp(env, m.head.zRot, 0.09f);
+                m.body.yRot = Mth.lerp(env, m.body.yRot, m.body.yRot - 0.10f);
+
+                arms.leftUpper.xRot = Mth.lerp(env, arms.leftUpper.xRot, -0.82f);
+                arms.leftUpper.yRot = Mth.lerp(env, arms.leftUpper.yRot, 0.24f + wave * 0.18f);
+                arms.leftUpper.zRot = Mth.lerp(env, arms.leftUpper.zRot, -0.16f);
+                arms.leftForearm.xRot = Mth.lerp(env, arms.leftForearm.xRot, -1.05f);
+                arms.leftForearm.yRot = Mth.lerp(env, arms.leftForearm.yRot, 0.20f + wave * 0.42f);
+                arms.leftForearm.zRot = Mth.lerp(env, arms.leftForearm.zRot, -0.25f + wave * 0.18f);
+            }
+            case POINT_CAMERA -> {
+                // 伸手指镜头 ("你等着"): slight lean forward, crisp left arm straight toward camera, cold stare & hold
+                float env = smoothHold(u, 0.0f, 0.16f, 0.74f, 1.0f);
+                float fingerTap = Mth.sin(Mth.clamp((u - 0.22f) / 0.45f, 0.0f, 1.0f) * Mth.PI * 2.0f) * 0.06f;
+
+                m.body.xRot = Mth.lerp(env, m.body.xRot, 0.12f);
+                m.body.yRot = Mth.lerp(env, m.body.yRot, -0.08f);
+                m.head.yRot = Mth.lerp(env, m.head.yRot, 0.02f);
+                m.head.xRot = Mth.lerp(env, m.head.xRot, 0.08f);
+                m.head.zRot = Mth.lerp(env, m.head.zRot, -0.05f);
+
+                arms.leftUpper.xRot = Mth.lerp(env, arms.leftUpper.xRot, -1.46f + fingerTap);
+                arms.leftUpper.yRot = Mth.lerp(env, arms.leftUpper.yRot, 0.06f);
+                arms.leftUpper.zRot = Mth.lerp(env, arms.leftUpper.zRot, -0.04f);
+                arms.leftForearm.xRot = Mth.lerp(env, arms.leftForearm.xRot, -0.06f);
+                arms.leftForearm.yRot = Mth.lerp(env, arms.leftForearm.yRot, 0.0f);
+                arms.leftForearm.zRot = Mth.lerp(env, arms.leftForearm.zRot, 0.0f);
+            }
+            case AIM_AT_CAMERA -> {
+                // 狂戳终极威慑: right arm snaps up cleanly aiming the TaCZ Glock 17 straight at screen center
+                float env = smoothHold(u, 0.0f, 0.14f, 0.76f, 1.0f);
+
+                m.body.yRot = Mth.lerp(env, m.body.yRot, -0.26f);
+                m.body.xRot = Mth.lerp(env, m.body.xRot, 0.06f);
+                m.head.yRot = Mth.lerp(env, m.head.yRot, 0.24f);
+                m.head.xRot = Mth.lerp(env, m.head.xRot, 0.04f);
+                m.head.zRot = Mth.lerp(env, m.head.zRot, 0.10f);
+
+                arms.rightUpper.xRot = Mth.lerp(env, arms.rightUpper.xRot, -1.42f);
+                arms.rightUpper.yRot = Mth.lerp(env, arms.rightUpper.yRot, 0.18f);
+                arms.rightUpper.zRot = Mth.lerp(env, arms.rightUpper.zRot, 0.06f);
+                arms.rightForearm.xRot = Mth.lerp(env, arms.rightForearm.xRot, -0.10f);
+                arms.rightForearm.yRot = Mth.lerp(env, arms.rightForearm.yRot, 0.0f);
+                arms.rightForearm.zRot = Mth.lerp(env, arms.rightForearm.zRot, 0.0f);
+
+                // Left hand drops to ready balance
+                arms.leftUpper.xRot = Mth.lerp(env, arms.leftUpper.xRot, -0.28f);
+                arms.leftUpper.yRot = Mth.lerp(env, arms.leftUpper.yRot, -0.12f);
+                arms.leftForearm.xRot = Mth.lerp(env, arms.leftForearm.xRot, -0.45f);
+            }
+            case SALUTE -> {
+                // 随性双指敬礼: crisp bent-elbow salute to brow/temple, short hold, cool flick outward
+                float env = smoothHold(u, 0.0f, 0.22f, 0.62f, 0.92f);
+                float flick = smoothPulse(u, 0.60f, 0.78f, 0.96f);
+
+                m.head.yRot = Mth.lerp(env, m.head.yRot, 0.04f);
+                m.head.xRot = Mth.lerp(env, m.head.xRot, -0.05f);
+                m.head.zRot = Mth.lerp(env, m.head.zRot, -0.06f);
+
+                arms.leftUpper.xRot = Mth.lerp(env, arms.leftUpper.xRot, -1.35f + flick * 0.25f);
+                arms.leftUpper.yRot = Mth.lerp(env, arms.leftUpper.yRot, 0.18f - flick * 0.40f);
+                arms.leftUpper.zRot = Mth.lerp(env, arms.leftUpper.zRot, -0.48f - flick * 0.28f);
+                arms.leftForearm.xRot = Mth.lerp(env, arms.leftForearm.xRot, -1.25f + flick * 0.90f);
+                arms.leftForearm.yRot = Mth.lerp(env, arms.leftForearm.yRot, 0.45f - flick * 0.45f);
+                arms.leftForearm.zRot = Mth.lerp(env, arms.leftForearm.zRot, 0.20f);
+            }
+            case FACEPALM_SIGH -> {
+                // 抬手扶额轻叹: left elbow lifts cleanly to brow, head dips slightly with calm shake
+                float env = smoothHold(u, 0.0f, 0.22f, 0.70f, 1.0f);
+                float shake = Mth.sin(Mth.clamp((u - 0.22f) / 0.48f, 0.0f, 1.0f) * Mth.PI * 2.0f) * 0.09f;
+
+                m.head.xRot = Mth.lerp(env, m.head.xRot, 0.22f);
+                m.head.yRot = Mth.lerp(env, m.head.yRot, shake);
+                m.head.zRot = Mth.lerp(env, m.head.zRot, 0.06f);
+
+                arms.leftUpper.xRot = Mth.lerp(env, arms.leftUpper.xRot, -1.18f);
+                arms.leftUpper.yRot = Mth.lerp(env, arms.leftUpper.yRot, 0.36f);
+                arms.leftUpper.zRot = Mth.lerp(env, arms.leftUpper.zRot, -0.22f);
+                arms.leftForearm.xRot = Mth.lerp(env, arms.leftForearm.xRot, -1.32f);
+                arms.leftForearm.yRot = Mth.lerp(env, arms.leftForearm.yRot, 0.52f);
+            }
+            case GUN_CHECK -> {
+                // 快速利落检枪: right forearm lifts & tilts Glock 45° to inspect slide, head glances down briefly
+                float env = smoothHold(u, 0.0f, 0.20f, 0.68f, 1.0f);
+
+                m.head.xRot = Mth.lerp(env, m.head.xRot, 0.24f);
+                m.head.yRot = Mth.lerp(env, m.head.yRot, -0.18f);
+                m.head.zRot = Mth.lerp(env, m.head.zRot, -0.07f);
+
+                arms.rightUpper.xRot = Mth.lerp(env, arms.rightUpper.xRot, -0.58f);
+                arms.rightUpper.yRot = Mth.lerp(env, arms.rightUpper.yRot, -0.26f);
+                arms.rightUpper.zRot = Mth.lerp(env, arms.rightUpper.zRot, 0.22f);
+                arms.rightForearm.xRot = Mth.lerp(env, arms.rightForearm.xRot, -0.96f);
+                arms.rightForearm.yRot = Mth.lerp(env, arms.rightForearm.yRot, -0.35f);
+                arms.rightForearm.zRot = Mth.lerp(env, arms.rightForearm.zRot, 0.42f);
+            }
+            case NONE -> {
+            }
+        }
+    }
+
+    /**
+     * Smooth ease-in -> full hold -> smooth ease-out envelope (0..1).
+     */
+    private static float smoothHold(float u, float tInStart, float tHoldStart, float tHoldEnd, float tOutEnd) {
+        if (u <= tInStart || u >= tOutEnd) return 0.0f;
+        if (u < tHoldStart) {
+            float x = (u - tInStart) / Math.max(0.001f, tHoldStart - tInStart);
+            return x * x * (3.0f - 2.0f * x);
+        }
+        if (u <= tHoldEnd) return 1.0f;
+        float x = (tOutEnd - u) / Math.max(0.001f, tOutEnd - tHoldEnd);
+        return x * x * (3.0f - 2.0f * x);
     }
 
     private static float smoothPulse(float t, float tStart, float tPeak, float tEnd) {
@@ -860,31 +1104,16 @@ public final class MenuPlayerRenderer {
         return u * u * (3.0f - 2.0f * u);
     }
 
-    private static void resetModelParts(PlayerModel<AbstractClientPlayer> m) {
+    private static void resetModelParts(PlayerModel<AbstractClientPlayer> m, ArticulatedArmRig arms) {
         m.head.setPos(0.0f, 0.0f, 0.0f);
         m.head.setRotation(0.0f, 0.0f, 0.0f);
         m.body.setPos(0.0f, 0.0f, 0.0f);
         m.body.setRotation(0.0f, 0.0f, 0.0f);
-        m.rightArm.setPos(-5.0f, 2.0f, 0.0f);
-        m.rightArm.setRotation(0.0f, 0.0f, 0.0f);
-        m.leftArm.setPos(5.0f, 2.0f, 0.0f);
-        m.leftArm.setRotation(0.0f, 0.0f, 0.0f);
-        m.rightLeg.setPos(-1.9f, 12.0f, 0.0f);
-        m.rightLeg.setRotation(0.0f, 0.0f, 0.0f);
-        m.leftLeg.setPos(1.9f, 12.0f, 0.0f);
-        m.leftLeg.setRotation(0.0f, 0.0f, 0.0f);
-        m.rightLeg.visible = true;
-        m.leftLeg.visible = true;
-        m.rightPants.visible = true;
-        m.leftPants.visible = true;
+        arms.reset();
     }
 
     private static void syncOuterLayers(PlayerModel<AbstractClientPlayer> m) {
         m.hat.copyFrom(m.head);
         m.jacket.copyFrom(m.body);
-        m.rightSleeve.copyFrom(m.rightArm);
-        m.leftSleeve.copyFrom(m.leftArm);
-        m.rightPants.copyFrom(m.rightLeg);
-        m.leftPants.copyFrom(m.leftLeg);
     }
 }

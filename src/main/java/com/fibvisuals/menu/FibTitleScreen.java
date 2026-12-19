@@ -361,6 +361,10 @@ public class FibTitleScreen extends Screen {
                 }
                 return true;
             }
+            if (FibThemeConfig.get().isEnable3dMenuScene()
+                    && MenuSceneRenderer.get().handleClick(minecraft, mouseX, mouseY)) {
+                return true;
+            }
         }
         return super.mouseClicked(mouseX, mouseY, button);
     }
