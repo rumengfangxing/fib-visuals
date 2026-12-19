@@ -34,6 +34,7 @@ import net.minecraft.world.item.ItemDisplayContext;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -44,15 +45,17 @@ import java.util.UUID;
 
 /**
  * Renders the local player's live skin at authentic adult vanilla 0.9375 proportions
- * (explicitly setting model.young = false) with articulated knee-joint leg bones
- * (thigh + shin + matching pants overlay from the live 64x64 player skin UV),
- * armed vigilance poses, multi-stage procedural idle animations, mouse-tracking gaze,
- * and verified TaCZ GunDisplay / fallback held-item rendering.
+ * (explicitly setting model.young = false) with:
+ * - Pre-TitleScreen skin preloading (FMLClientSetupEvent / FMLLoadCompleteEvent)
+ * - Articulated knee-joint leg bones (thigh + shin + matching pants overlay from live 64x64 skin UV)
+ * - Organic multi-layered human idle animations (breathing chain, weight shift, head tilts, weapon checks)
+ * - Direct TaCZ GunDisplayInstance + BedrockGunModel rendering on TitleScreen (bypasses empty CommonAssetsManager)
  */
 public final class MenuPlayerRenderer {
-    private boolean skinRequested = false;
-    private volatile ResourceLocation skinLocation;
-    private volatile boolean slimModel = false;
+    // Shared static skin cache so FMLClientSetupEvent preload is immediately available on TitleScreen frame 1
+    private static volatile boolean skinPreloadRequested = false;
+    private static volatile ResourceLocation cachedSkinLocation;
+    private static volatile boolean cachedSlimModel = false;
 
     private PlayerModel<AbstractClientPlayer> wideModel;
     private PlayerModel<AbstractClientPlayer> slimPlayerModel;
@@ -65,35 +68,79 @@ public final class MenuPlayerRenderer {
     private ModelPart leftShin;
 
     private final Map<String, ItemStack> itemCache = new HashMap<>();
+    private final Map<String, Optional<DirectTaczModel>> directTaczCache = new HashMap<>();
     private final Set<String> failedCustomItems = new HashSet<>();
     private boolean loggedTaczProbe = false;
 
     private float smoothHeadYaw = 0.0f;
     private float smoothHeadPitch = 0.0f;
 
-    public void ensureSkinAndModels(Minecraft mc) {
+    /**
+     * Direct TaCZ 3D Bedrock model handle resolved from ClientIndexManager.GUN_DISPLAY
+     * (already populated during client resource reload even when mc.level == null).
+     */
+    private static final class DirectTaczModel {
+        final ItemStack stack;
+        final Object gunModel;
+        final ResourceLocation texture;
+        final Object transformScale;
+        final String displayId;
+
+        DirectTaczModel(ItemStack stack, Object gunModel, ResourceLocation texture, Object transformScale, String displayId) {
+            this.stack = stack;
+            this.gunModel = gunModel;
+            this.texture = texture;
+            this.transformScale = transformScale;
+            this.displayId = displayId;
+        }
+    }
+
+    /**
+     * Invoked on the Render thread during FMLClientSetupEvent / FMLLoadCompleteEvent
+     * so vanilla SkinManager and CustomSkinLoader finish fetching before TitleScreen opens.
+     */
+    public static void preloadLocalPlayerSkin() {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc != null) {
+            ensureSkinRequested(mc);
+        }
+    }
+
+    private static void ensureSkinRequested(Minecraft mc) {
         if (mc == null) return;
-        if (!skinRequested) {
-            skinRequested = true;
-            GameProfile profile = mc.getUser() != null ? mc.getUser().getGameProfile() : null;
+        GameProfile profile = mc.getUser() != null ? mc.getUser().getGameProfile() : null;
+        if (cachedSkinLocation == null) {
             UUID safeUuid = (profile != null && profile.getId() != null)
                     ? profile.getId()
                     : UUIDUtil.createOfflinePlayerUUID(profile != null && profile.getName() != null ? profile.getName() : "Player");
-            this.skinLocation = DefaultPlayerSkin.getDefaultSkin(safeUuid);
-            this.slimModel = "slim".equals(DefaultPlayerSkin.getSkinModelName(safeUuid));
-            if (profile != null && profile.getId() != null && mc.getSkinManager() != null) {
-                try {
-                    mc.getSkinManager().registerSkins(profile, (type, loc, tex) -> {
-                        if (type == MinecraftProfileTexture.Type.SKIN && loc != null) {
-                            this.skinLocation = loc;
-                            String modelMeta = tex.getMetadata("model");
-                            this.slimModel = "slim".equals(modelMeta);
-                        }
-                    }, true);
-                } catch (Throwable ignored) {
-                }
-            }
+            cachedSkinLocation = DefaultPlayerSkin.getDefaultSkin(safeUuid);
+            cachedSlimModel = "slim".equals(DefaultPlayerSkin.getSkinModelName(safeUuid));
         }
+
+        if (skinPreloadRequested) return;
+        if (profile == null || profile.getId() == null || mc.getSkinManager() == null) {
+            return;
+        }
+
+        skinPreloadRequested = true;
+        try {
+            FibVisuals.LOGGER.info("Preloading local player skin for {} (uuid={})", profile.getName(), profile.getId());
+            mc.getSkinManager().registerSkins(profile, (type, loc, tex) -> {
+                if (type == MinecraftProfileTexture.Type.SKIN && loc != null) {
+                    cachedSkinLocation = loc;
+                    String modelMeta = tex != null ? tex.getMetadata("model") : null;
+                    cachedSlimModel = "slim".equals(modelMeta);
+                    FibVisuals.LOGGER.info("Local player skin ready for 3D menu: {} (slim={})", loc, cachedSlimModel);
+                }
+            }, true);
+        } catch (Throwable t) {
+            FibVisuals.LOGGER.warn("Early player skin preload failed: {}", t.toString());
+        }
+    }
+
+    public void ensureSkinAndModels(Minecraft mc) {
+        if (mc == null) return;
+        ensureSkinRequested(mc);
 
         if (wideModel == null && mc.getEntityModels() != null) {
             wideModel = new PlayerModel<>(mc.getEntityModels().bakeLayer(ModelLayers.PLAYER), false);
@@ -160,6 +207,7 @@ public final class MenuPlayerRenderer {
         leftThigh = null;
         leftShin = null;
         itemCache.clear();
+        directTaczCache.clear();
         failedCustomItems.clear();
         loggedTaczProbe = false;
     }
@@ -175,8 +223,9 @@ public final class MenuPlayerRenderer {
             int packedLight
     ) {
         ensureSkinAndModels(mc);
-        PlayerModel<AbstractClientPlayer> model = slimModel ? slimPlayerModel : wideModel;
-        if (model == null || skinLocation == null) return;
+        ResourceLocation skin = cachedSkinLocation;
+        PlayerModel<AbstractClientPlayer> model = cachedSlimModel ? slimPlayerModel : wideModel;
+        if (model == null || skin == null) return;
 
         // CRITICAL: EntityModel.young defaults to true in MC 1.20.1!
         // Always force adult proportions (1.875 blocks tall) instead of 0.5x baby-zombie scale.
@@ -203,7 +252,7 @@ public final class MenuPlayerRenderer {
         poseStack.scale(-0.9375f, -0.9375f, 0.9375f);
         poseStack.translate(0.0f, -1.501f, 0.0f);
 
-        VertexConsumer vc = bufferSource.getBuffer(RenderType.entityTranslucent(skinLocation));
+        VertexConsumer vc = bufferSource.getBuffer(RenderType.entityTranslucent(skin));
         model.renderToBuffer(poseStack, vc, packedLight, OverlayTexture.NO_OVERLAY, 1.0f, 1.0f, 1.0f, 1.0f);
         if (useArticulatedLegs && articulatedLegsRoot != null) {
             articulatedLegsRoot.render(poseStack, vc, packedLight, OverlayTexture.NO_OVERLAY, 1.0f, 1.0f, 1.0f, 1.0f);
@@ -232,9 +281,27 @@ public final class MenuPlayerRenderer {
         if ((itemId == null || itemId.isBlank()) && (fallbackId == null || fallbackId.isBlank())) {
             return;
         }
+
         String cacheKey = itemId + "|" + snbt;
         boolean primaryFailed = failedCustomItems.contains(cacheKey);
-        ItemStack stack = primaryFailed ? resolveItemStack(fallbackId, "") : resolveItemStack(itemId, snbt);
+
+        // Path 1: Direct TaCZ BedrockGunModel rendering on TitleScreen
+        // (bypasses TimelessAPI.getGunDisplay(ItemStack) which fails when CommonAssetsManager is empty before world load)
+        if (!primaryFailed && isTaczGunId(itemId)) {
+            Optional<DirectTaczModel> directOpt = directTaczCache.computeIfAbsent(cacheKey,
+                    k -> resolveDirectTaczModel(itemId, snbt));
+            if (directOpt.isPresent()) {
+                if (renderDirectTaczGun(directOpt.get(), model, poseStack, bufferSource, arm, packedLight, cacheKey)) {
+                    return;
+                }
+                primaryFailed = true;
+            }
+        }
+
+        // Path 2: Standard vanilla / non-TaCZ item rendering (or fallback weapon if TaCZ gun unavailable)
+        ItemStack stack = (primaryFailed || isTaczGunId(itemId))
+                ? resolveItemStack(fallbackId, "")
+                : resolveItemStack(itemId, snbt);
         if (stack.isEmpty() && fallbackId != null && !fallbackId.isBlank()) {
             stack = resolveItemStack(fallbackId, "");
         }
@@ -281,6 +348,262 @@ public final class MenuPlayerRenderer {
         }
     }
 
+    private static boolean isTaczGunId(String itemId) {
+        if (itemId == null) return false;
+        ResourceLocation loc = ResourceLocation.tryParse(itemId.trim());
+        return loc != null && "tacz".equals(loc.getNamespace()) && loc.getPath().contains("gun");
+    }
+
+    /**
+     * Resolves a TaCZ GunDisplayInstance directly from ClientIndexManager / TimelessAPI.getGunDisplay(RL, RL).
+     * Per MCModderAnchor/TACZ 1.20.1 source:
+     * - TimelessAPI.getGunDisplay(ItemStack) fails on TitleScreen because CommonAssetsManager is empty before world load.
+     * - ClientIndexManager.GUN_DISPLAY IS already loaded during client resource reload.
+     * - TimelessAPI.getGunDisplay(ResourceLocation displayId, ResourceLocation fallbackGunId) skips CommonAssetsManager!
+     */
+    @SuppressWarnings("unchecked")
+    private Optional<DirectTaczModel> resolveDirectTaczModel(String itemId, String snbt) {
+        try {
+            ResourceLocation itemLoc = ResourceLocation.tryParse(itemId.trim());
+            if (itemLoc == null) return Optional.empty();
+            Optional<Item> optItem = BuiltInRegistries.ITEM.getOptional(itemLoc);
+            if (optItem.isEmpty() || optItem.get() == Items.AIR) return Optional.empty();
+            Item gunItem = optItem.get();
+
+            String preferredGunId = "tacz:glock_17";
+            String preferredDisplayId = "tacz:glock_17_display";
+            CompoundTag parsedTag = null;
+            if (snbt != null && !snbt.isBlank()) {
+                parsedTag = TagParser.parseTag(snbt);
+                if (parsedTag.contains("GunId")) {
+                    preferredGunId = parsedTag.getString("GunId");
+                }
+                if (parsedTag.contains("GunDisplayId")) {
+                    preferredDisplayId = parsedTag.getString("GunDisplayId");
+                } else {
+                    preferredDisplayId = preferredGunId + "_display";
+                }
+            }
+
+            Class<?> timelessApi = Class.forName("com.tacz.guns.api.TimelessAPI");
+            Method getGunDisplayByIds = null;
+            try {
+                getGunDisplayByIds = timelessApi.getMethod("getGunDisplay", ResourceLocation.class, ResourceLocation.class);
+            } catch (NoSuchMethodException ignored) {
+            }
+
+            String[][] candidates = new String[][]{
+                    {preferredGunId, preferredDisplayId},
+                    {"tacz:glock_17", "tacz:glock_17_display"},
+                    {"tacz:cz75", "tacz:cz75_display"},
+                    {"tacz:p320", "tacz:p320_display"},
+                    {"tacz:deagle", "tacz:deagle_display"},
+                    {"tacz:m1911", "tacz:m1911_display"}
+            };
+
+            // Strategy 1: TimelessAPI.getGunDisplay(displayId, gunId) (bypasses CommonAssetsManager!)
+            if (getGunDisplayByIds != null) {
+                for (String[] pair : candidates) {
+                    ResourceLocation gId = ResourceLocation.tryParse(pair[0]);
+                    ResourceLocation dId = ResourceLocation.tryParse(pair[1]);
+                    if (gId == null || dId == null) continue;
+                    Optional<?> dispOpt = (Optional<?>) getGunDisplayByIds.invoke(null, dId, gId);
+                    if (dispOpt != null && dispOpt.isPresent()) {
+                        DirectTaczModel resolved = extractDirectModel(gunItem, parsedTag, pair[0], pair[1], dispOpt.get());
+                        if (resolved != null) {
+                            logTaczSuccess(resolved);
+                            return Optional.of(resolved);
+                        }
+                    }
+                }
+            }
+
+            // Strategy 2: Scan ClientIndexManager.GUN_DISPLAY map directly for any loaded pistol display
+            try {
+                Class<?> clientIndexManager = Class.forName("com.tacz.guns.client.resource.ClientIndexManager");
+                Field gunDisplayField = clientIndexManager.getField("GUN_DISPLAY");
+                Map<ResourceLocation, Object> gunDisplayMap = (Map<ResourceLocation, Object>) gunDisplayField.get(null);
+                if (gunDisplayMap != null && !gunDisplayMap.isEmpty()) {
+                    // First pass: look for preferred or common pistol names
+                    for (Map.Entry<ResourceLocation, Object> entry : gunDisplayMap.entrySet()) {
+                        String path = entry.getKey().getPath().toLowerCase();
+                        if (path.contains("glock") || path.contains("pistol") || path.contains("cz75")
+                                || path.contains("p320") || path.contains("deagle") || path.contains("1911")
+                                || path.contains("usp") || path.contains("m9")) {
+                            String dIdStr = entry.getKey().toString();
+                            String gIdStr = dIdStr.endsWith("_display")
+                                    ? dIdStr.substring(0, dIdStr.length() - "_display".length())
+                                    : dIdStr;
+                            DirectTaczModel resolved = extractDirectModel(gunItem, parsedTag, gIdStr, dIdStr, entry.getValue());
+                            if (resolved != null) {
+                                logTaczSuccess(resolved);
+                                return Optional.of(resolved);
+                            }
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+
+            if (!loggedTaczProbe) {
+                loggedTaczProbe = true;
+                FibVisuals.LOGGER.info("TaCZ TitleScreen direct probe found no ready GunDisplayInstance, using fallback weapon");
+            }
+        } catch (Throwable t) {
+            if (!loggedTaczProbe) {
+                loggedTaczProbe = true;
+                FibVisuals.LOGGER.info("TaCZ TitleScreen direct probe unavailable ({}), using fallback weapon", t.toString());
+            }
+        }
+        return Optional.empty();
+    }
+
+    private static DirectTaczModel extractDirectModel(
+            Item gunItem, CompoundTag parsedTag, String gunId, String displayId, Object displayInstance
+    ) {
+        if (displayInstance == null) return null;
+        try {
+            Method getGunModel = displayInstance.getClass().getMethod("getGunModel");
+            Method getModelTexture = displayInstance.getClass().getMethod("getModelTexture");
+            Object gunModel = getGunModel.invoke(displayInstance);
+            ResourceLocation texture = (ResourceLocation) getModelTexture.invoke(displayInstance);
+            if (gunModel == null || texture == null) return null;
+
+            Object transformScale = null;
+            try {
+                Method getTransform = displayInstance.getClass().getMethod("getTransform");
+                Object transform = getTransform.invoke(displayInstance);
+                if (transform != null) {
+                    Method getScale = transform.getClass().getMethod("getScale");
+                    transformScale = getScale.invoke(transform);
+                }
+            } catch (Throwable ignored) {
+            }
+
+            ItemStack stack = buildTaczStack(gunItem, parsedTag, gunId, displayId);
+            return new DirectTaczModel(stack, gunModel, texture, transformScale, displayId);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private void logTaczSuccess(DirectTaczModel resolved) {
+        if (!loggedTaczProbe) {
+            loggedTaczProbe = true;
+            FibVisuals.LOGGER.info("TaCZ TitleScreen direct 3D pistol ready! displayId={}, texture={}",
+                    resolved.displayId, resolved.texture);
+        }
+    }
+
+    /**
+     * Renders the resolved TaCZ BedrockGunModel directly in hand space using GunItemTransforms.apply(...)
+     * and BedrockGunModel.render(...), completely bypassing GunItemRendererWrapper's CommonAssetsManager gate.
+     */
+    private boolean renderDirectTaczGun(
+            DirectTaczModel direct,
+            PlayerModel<AbstractClientPlayer> model,
+            PoseStack poseStack,
+            MultiBufferSource bufferSource,
+            HumanoidArm arm,
+            int packedLight,
+            String cacheKey
+    ) {
+        boolean isLeft = (arm == HumanoidArm.LEFT);
+        ItemDisplayContext ctx = isLeft
+                ? ItemDisplayContext.THIRD_PERSON_LEFT_HAND
+                : ItemDisplayContext.THIRD_PERSON_RIGHT_HAND;
+
+        poseStack.pushPose();
+        try {
+            model.translateToHand(arm, poseStack);
+            poseStack.mulPose(Axis.XP.rotationDegrees(-90.0f));
+            poseStack.mulPose(Axis.YP.rotationDegrees(180.0f));
+            poseStack.translate((isLeft ? -1 : 1) / 16.0f, 0.125f, -0.625f);
+            // Match ItemRenderer.render() pre-translation expected by GunItemTransforms.apply()
+            poseStack.translate(-0.5f, -0.5f, -0.5f);
+
+            // Disable first-person hand rendering on the BedrockGunModel if supported
+            try {
+                Method setRenderHand = direct.gunModel.getClass().getMethod("setRenderHand", boolean.class);
+                setRenderHand.invoke(direct.gunModel, false);
+            } catch (Throwable ignored) {
+            }
+
+            // Apply TaCZ's exact third-person hand origin & scale transform
+            boolean appliedTransform = false;
+            try {
+                Class<?> transformsCls = Class.forName("com.tacz.guns.client.renderer.item.GunItemTransforms");
+                for (Method m : transformsCls.getMethods()) {
+                    if ("apply".equals(m.getName()) && m.getParameterCount() == 4) {
+                        m.invoke(null, ctx, direct.transformScale, direct.gunModel, poseStack);
+                        appliedTransform = true;
+                        break;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            if (!appliedTransform) {
+                poseStack.translate(0.5, 2.0, 0.5);
+                poseStack.scale(-1.0f, -1.0f, 1.0f);
+            }
+
+            RenderType renderType = RenderType.entityCutout(direct.texture);
+            if (!invokeBedrockGunRender(direct.gunModel, poseStack, direct.stack, ctx, renderType, packedLight, bufferSource)) {
+                failedCustomItems.add(cacheKey);
+                return false;
+            }
+            return true;
+        } catch (Throwable t) {
+            failedCustomItems.add(cacheKey);
+            FibVisuals.LOGGER.warn("Direct TaCZ pistol render failed on TitleScreen ({}), switching to fallback", t.toString());
+            return false;
+        } finally {
+            poseStack.popPose();
+        }
+    }
+
+    private static boolean invokeBedrockGunRender(
+            Object gunModel,
+            PoseStack poseStack,
+            ItemStack stack,
+            ItemDisplayContext ctx,
+            RenderType renderType,
+            int packedLight,
+            MultiBufferSource bufferSource
+    ) throws Exception {
+        Class<?> cls = gunModel.getClass();
+        // Preferred: 7-arg overload with explicit MultiBufferSource (TaCZ 1.2.0)
+        try {
+            Method m7 = cls.getMethod("render",
+                    PoseStack.class, ItemStack.class, ItemDisplayContext.class,
+                    RenderType.class, int.class, int.class, MultiBufferSource.class);
+            m7.invoke(gunModel, poseStack, stack, ctx, renderType, packedLight, OverlayTexture.NO_OVERLAY, bufferSource);
+            return true;
+        } catch (NoSuchMethodException ignored) {
+        }
+        // Fallback: 11-arg overload with RGBA + MultiBufferSource
+        try {
+            Method m11 = cls.getMethod("render",
+                    PoseStack.class, ItemStack.class, ItemDisplayContext.class,
+                    RenderType.class, int.class, int.class,
+                    float.class, float.class, float.class, float.class, MultiBufferSource.class);
+            m11.invoke(gunModel, poseStack, stack, ctx, renderType, packedLight, OverlayTexture.NO_OVERLAY,
+                    1.0f, 1.0f, 1.0f, 1.0f, bufferSource);
+            return true;
+        } catch (NoSuchMethodException ignored) {
+        }
+        // Fallback: 6-arg overload (TaCZ 1.1.x)
+        try {
+            Method m6 = cls.getMethod("render",
+                    PoseStack.class, ItemStack.class, ItemDisplayContext.class,
+                    RenderType.class, int.class, int.class);
+            m6.invoke(gunModel, poseStack, stack, ctx, renderType, packedLight, OverlayTexture.NO_OVERLAY);
+            return true;
+        } catch (NoSuchMethodException ignored) {
+        }
+        return false;
+    }
+
     private ItemStack resolveItemStack(String itemId, String snbt) {
         if (itemId == null || itemId.isBlank()) return ItemStack.EMPTY;
         String key = itemId + "|" + (snbt != null ? snbt : "");
@@ -289,12 +612,6 @@ public final class MenuPlayerRenderer {
             if (loc == null) return ItemStack.EMPTY;
             Optional<Item> opt = BuiltInRegistries.ITEM.getOptional(loc);
             if (opt.isEmpty() || opt.get() == Items.AIR) return ItemStack.EMPTY;
-
-            // Special TaCZ verification: try direct client GunDisplayId first (works on TitleScreen
-            // in TaCZ 1.1.x/1.2.0 before world load), then ClientGunIndex fallback.
-            if ("tacz".equals(loc.getNamespace()) && loc.getPath().contains("gun")) {
-                return resolveVerifiedTaczGun(opt.get(), snbt);
-            }
 
             ItemStack stack = new ItemStack(opt.get());
             if (snbt != null && !snbt.isBlank()) {
@@ -307,127 +624,6 @@ public final class MenuPlayerRenderer {
             }
             return stack;
         });
-    }
-
-    /**
-     * Reflectively verifies TaCZ client gun display assets on TitleScreen before returning a gun ItemStack.
-     * Path A: Direct GunDisplayId lookup via TimelessAPI.getGunDisplay(ItemStack) (works on TitleScreen
-     *         even when ClientGunIndex is 0 prior to server sync in TaCZ 1.1.x / 1.2.0).
-     * Path B: ClientGunIndex lookup via TimelessAPI.getAllClientGunIndex() (works after returning from a world).
-     * Always verifies that the returned GunDisplayInstance has a non-null 3D gun model to guarantee zero missingno!
-     */
-    @SuppressWarnings("unchecked")
-    private ItemStack resolveVerifiedTaczGun(Item gunItem, String snbt) {
-        try {
-            String preferredGunId = "tacz:glock_17";
-            String preferredDisplayId = "";
-            CompoundTag parsedTag = null;
-            if (snbt != null && !snbt.isBlank()) {
-                parsedTag = TagParser.parseTag(snbt);
-                if (parsedTag.contains("GunId")) {
-                    preferredGunId = parsedTag.getString("GunId");
-                }
-                if (parsedTag.contains("GunDisplayId")) {
-                    preferredDisplayId = parsedTag.getString("GunDisplayId");
-                }
-            }
-
-            Class<?> timelessApi = Class.forName("com.tacz.guns.api.TimelessAPI");
-            Method getGunDisplayByStack = null;
-            try {
-                getGunDisplayByStack = timelessApi.getMethod("getGunDisplay", ItemStack.class);
-            } catch (NoSuchMethodException ignored) {
-            }
-
-            // Path A: Try direct GunDisplayId candidates on TitleScreen (bypasses empty ClientGunIndex!)
-            if (getGunDisplayByStack != null) {
-                String derivedDisplay = preferredGunId.endsWith("_display")
-                        ? preferredGunId
-                        : preferredGunId + "_display";
-                String[][] candidates = new String[][]{
-                        {preferredGunId, preferredDisplayId.isEmpty() ? derivedDisplay : preferredDisplayId},
-                        {preferredGunId, preferredGunId},
-                        {"tacz:glock_17", "tacz:glock_17_display"},
-                        {"tacz:cz75", "tacz:cz75_display"},
-                        {"tacz:deagle", "tacz:deagle_display"},
-                        {"tacz:p320", "tacz:p320_display"},
-                        {"tacz:m1911", "tacz:m1911_display"}
-                };
-                for (String[] pair : candidates) {
-                    if (pair[0] == null || pair[0].isEmpty() || pair[1] == null || pair[1].isEmpty()) continue;
-                    ItemStack cand = buildTaczStack(gunItem, parsedTag, pair[0], pair[1]);
-                    Optional<?> dispOpt = (Optional<?>) getGunDisplayByStack.invoke(null, cand);
-                    if (dispOpt != null && dispOpt.isPresent() && isGunDisplayModelReady(dispOpt.get())) {
-                        if (!loggedTaczProbe) {
-                            loggedTaczProbe = true;
-                            FibVisuals.LOGGER.info("TaCZ TitleScreen probe: direct GunDisplay ready! gunId={}, displayId={}",
-                                    pair[0], pair[1]);
-                        }
-                        return cand;
-                    }
-                }
-            }
-
-            // Path B: Fallback to ClientGunIndex (populated after visiting a world or in TaCZ 1.0.x)
-            Method getClientGunIndex = timelessApi.getMethod("getClientGunIndex", ResourceLocation.class);
-            Method getAllClientGunIndex = timelessApi.getMethod("getAllClientGunIndex");
-
-            ResourceLocation preferredId = ResourceLocation.tryParse(preferredGunId);
-            ResourceLocation matchedId = null;
-
-            if (preferredId != null) {
-                Optional<?> prefOpt = (Optional<?>) getClientGunIndex.invoke(null, preferredId);
-                if (prefOpt != null && prefOpt.isPresent()) {
-                    matchedId = preferredId;
-                }
-            }
-
-            Set<Map.Entry<ResourceLocation, Object>> allClient = (Set<Map.Entry<ResourceLocation, Object>>) getAllClientGunIndex.invoke(null);
-            int totalClientGuns = allClient != null ? allClient.size() : 0;
-
-            if (matchedId == null && allClient != null && !allClient.isEmpty()) {
-                for (Map.Entry<ResourceLocation, Object> entry : allClient) {
-                    String path = entry.getKey().getPath().toLowerCase();
-                    if (path.contains("glock") || path.contains("pistol") || path.contains("deagle")
-                            || path.contains("m9") || path.contains("usp") || path.contains("p320")
-                            || path.contains("cz75") || path.contains("1911")) {
-                        matchedId = entry.getKey();
-                        break;
-                    }
-                }
-                if (matchedId == null) {
-                    matchedId = allClient.iterator().next().getKey();
-                }
-            }
-
-            if (matchedId != null) {
-                String dispId = matchedId.toString() + "_display";
-                ItemStack candidate = buildTaczStack(gunItem, parsedTag, matchedId.toString(), dispId);
-                boolean displayReady = true;
-                if (getGunDisplayByStack != null) {
-                    Optional<?> dispOpt = (Optional<?>) getGunDisplayByStack.invoke(null, candidate);
-                    displayReady = (dispOpt != null && dispOpt.isPresent() && isGunDisplayModelReady(dispOpt.get()));
-                }
-                if (!loggedTaczProbe) {
-                    loggedTaczProbe = true;
-                    FibVisuals.LOGGER.info("TaCZ TitleScreen probe: clientGuns={}, matchedId={}, displayReady={}",
-                            totalClientGuns, matchedId, displayReady);
-                }
-                if (displayReady) {
-                    return candidate;
-                }
-            } else if (!loggedTaczProbe) {
-                loggedTaczProbe = true;
-                FibVisuals.LOGGER.info("TaCZ TitleScreen probe: directDisplay=false, clientGuns={} (assets not ready before world load), using fallback weapon",
-                        totalClientGuns);
-            }
-        } catch (Throwable t) {
-            if (!loggedTaczProbe) {
-                loggedTaczProbe = true;
-                FibVisuals.LOGGER.info("TaCZ TitleScreen probe unavailable ({}), using fallback weapon", t.toString());
-            }
-        }
-        return ItemStack.EMPTY;
     }
 
     private static ItemStack buildTaczStack(Item gunItem, CompoundTag baseTag, String gunId, String displayId) {
@@ -443,20 +639,11 @@ public final class MenuPlayerRenderer {
         return stack;
     }
 
-    private static boolean isGunDisplayModelReady(Object displayInstance) {
-        if (displayInstance == null) return false;
-        try {
-            Method getGunModel = displayInstance.getClass().getMethod("getGunModel");
-            return getGunModel.invoke(displayInstance) != null;
-        } catch (NoSuchMethodException ignored) {
-            return true;
-        } catch (Throwable t) {
-            return false;
-        }
-    }
-
     /**
-     * Applies pose & procedural idle animation.
+     * Applies pose & organic, multi-layered human idle animation.
+     * Uses coprime rhythms (breathing ~3.4s, weight-shift ~9.2s, vigilance/check ~7.8s & 11.3s)
+     * plus expressive head tilts and coupled torso+weapon mouse tracking so the character feels alive.
+     *
      * @return true when articulated bent-knee leg bones should be rendered in place of stiff vanilla legs.
      */
     private boolean applyPoseAndIdleAnimation(
@@ -466,162 +653,210 @@ public final class MenuPlayerRenderer {
             float normMouseX,
             float normMouseY
     ) {
-        // Layer 1: Continuous natural breathing & micro-sway
-        float breath = Mth.sin(t * 1.55f);
-        float breathSlow = Mth.sin(t * 0.72f);
+        // Layer 1: Natural asymmetric human breathing (inhale slightly quicker than exhale, ~3.4s period)
+        float breathPhase = t * 1.85f;
+        float breath = Mth.sin(breathPhase) + 0.22f * Mth.sin(breathPhase * 2.0f - 0.5f);
+        float breathChest = breath * 0.85f;
 
-        // Layer 2: Periodic organic vigilance micro-actions (6.5s cycle with smoothstep hold)
-        float cycle = (t % 6.5f) / 6.5f;
-        float lookLeftPulse = smoothPulse(cycle, 0.18f, 0.34f, 0.48f);
-        float lookRightPulse = smoothPulse(cycle, 0.62f, 0.76f, 0.90f);
-        float weaponShift = smoothPulse(cycle, 0.42f, 0.52f, 0.64f);
+        // Layer 2: Slow organic weight shift (~9.2s coprime rhythm)
+        float weightShift = Mth.sin(t * 0.68f);
+        float secondarySway = Mth.cos(t * 0.43f + 0.7f);
 
-        // Layer 3: Smooth mouse gaze tracking
-        float targetYaw = Mth.clamp(normMouseX * 0.32f, -0.36f, 0.36f);
-        float targetPitch = Mth.clamp(normMouseY * 0.18f, -0.20f, 0.22f);
-        smoothHeadYaw += (targetYaw - smoothHeadYaw) * 0.08f;
-        smoothHeadPitch += (targetPitch - smoothHeadPitch) * 0.08f;
+        // Layer 3: Non-repeating organic micro-actions across two coprime cycles (7.8s & 11.3s)
+        float cycleA = (t % 7.8f) / 7.8f;
+        float cycleB = (t % 11.3f) / 11.3f;
+        float lookLeftPulse = smoothPulse(cycleA, 0.10f, 0.28f, 0.46f);
+        float lookRightPulse = smoothPulse(cycleA, 0.58f, 0.74f, 0.92f);
+        float weaponCheck = smoothPulse(cycleB, 0.24f, 0.42f, 0.62f);
+        float shoulderRelax = smoothPulse(cycleB, 0.68f, 0.80f, 0.95f);
+
+        // Layer 4: Smooth mouse gaze tracking with subtle upper-body & weapon follow-through
+        float targetYaw = Mth.clamp(normMouseX * 0.42f, -0.46f, 0.46f);
+        float targetPitch = Mth.clamp(normMouseY * 0.24f, -0.26f, 0.28f);
+        smoothHeadYaw += (targetYaw - smoothHeadYaw) * 0.085f;
+        smoothHeadPitch += (targetPitch - smoothHeadPitch) * 0.085f;
 
         boolean twoHanded = scene.twoHanded();
 
         switch (scene.playerPose()) {
             case STAND_TACTICAL -> {
-                m.body.yRot = -0.16f + breathSlow * 0.025f;
-                m.body.xRot = 0.04f + breath * 0.014f;
-                m.head.y = breath * 0.10f;
+                // Organic breathing + weight shift through torso & hips
+                float bodyDrop = Mth.clamp(breathChest * 0.18f + Math.abs(weightShift) * 0.14f, -0.25f, 0.35f);
+                m.body.y = bodyDrop;
+                m.body.yRot = -0.16f + weightShift * 0.065f + smoothHeadYaw * 0.22f;
+                m.body.xRot = 0.045f + breathChest * 0.036f + weaponCheck * 0.03f;
+                m.body.zRot = weightShift * 0.032f;
 
-                // Articulated braced combat stance (subtle knee flex on both legs)
+                // Head counter-stabilizes chest breathing while scanning + expressive natural head tilt (zRot)
+                float scanYaw = (lookLeftPulse * -0.34f) + (lookRightPulse * 0.28f) - (weaponCheck * 0.12f);
+                float scanPitch = (lookLeftPulse * -0.05f) + (lookRightPulse * 0.04f) + (weaponCheck * 0.14f);
+                float headTilt = (lookLeftPulse * -0.075f) + (lookRightPulse * 0.065f)
+                        + (weaponCheck * 0.055f) + weightShift * 0.025f + smoothHeadYaw * 0.10f;
+
+                m.head.y = bodyDrop - breathChest * 0.08f;
+                m.head.yRot = 0.08f + scanYaw + smoothHeadYaw * 0.78f;
+                m.head.xRot = 0.02f - breathChest * 0.022f + scanPitch + smoothHeadPitch;
+                m.head.zRot = headTilt;
+
+                // Articulated braced combat stance with subtle weight-transfer knee flex
                 if (rightThigh != null) {
-                    leftThigh.setPos(1.9f, 12.0f, 0.0f);
-                    leftThigh.setRotation(-0.20f, -0.16f, -0.05f);
-                    leftShin.setRotation(0.18f, 0.0f, 0.0f);
+                    float flexL = 0.18f + Math.max(0.0f, weightShift) * 0.08f + breathChest * 0.02f;
+                    float flexR = 0.14f + Math.max(0.0f, -weightShift) * 0.08f + breathChest * 0.02f;
 
-                    rightThigh.setPos(-1.9f, 12.0f, 0.0f);
-                    rightThigh.setRotation(0.10f, 0.18f, 0.05f);
-                    rightShin.setRotation(0.14f, 0.0f, 0.0f);
+                    leftThigh.setPos(1.9f, 12.0f + bodyDrop * 0.45f, 0.0f);
+                    leftThigh.setRotation(-0.20f - flexL * 0.35f, -0.16f + weightShift * 0.03f, -0.05f);
+                    leftShin.setRotation(flexL, 0.0f, 0.0f);
+
+                    rightThigh.setPos(-1.9f, 12.0f + bodyDrop * 0.45f, 0.0f);
+                    rightThigh.setRotation(0.10f - flexR * 0.25f, 0.18f + weightShift * 0.03f, 0.05f);
+                    rightShin.setRotation(flexR, 0.0f, 0.0f);
                 }
 
                 if (twoHanded) {
-                    m.rightArm.y = 2.0f + breath * 0.12f;
-                    m.leftArm.y = 2.0f + breath * 0.12f;
+                    m.rightArm.y = 2.0f + bodyDrop + breathChest * 0.22f;
+                    m.leftArm.y = 2.0f + bodyDrop + breathChest * 0.22f;
 
-                    m.rightArm.xRot = -0.86f + breath * 0.022f - weaponShift * 0.07f;
-                    m.rightArm.yRot = -0.22f + breathSlow * 0.02f;
-                    m.rightArm.zRot = 0.10f;
+                    m.rightArm.xRot = -0.86f + breathChest * 0.045f - weaponCheck * 0.14f + smoothHeadPitch * 0.18f;
+                    m.rightArm.yRot = -0.22f + weightShift * 0.045f + smoothHeadYaw * 0.16f;
+                    m.rightArm.zRot = 0.10f + breathChest * 0.025f;
 
-                    m.leftArm.xRot = -0.94f + breath * 0.020f - weaponShift * 0.06f;
-                    m.leftArm.yRot = 0.56f - breathSlow * 0.02f;
-                    m.leftArm.zRot = -0.06f;
+                    m.leftArm.xRot = -0.94f + breathChest * 0.040f - weaponCheck * 0.12f + smoothHeadPitch * 0.18f;
+                    m.leftArm.yRot = 0.56f - weightShift * 0.045f + smoothHeadYaw * 0.16f;
+                    m.leftArm.zRot = -0.06f - breathChest * 0.020f;
                 } else {
-                    // Single-handed tactical pistol low-ready: right arm angled cleanly forward-outward
-                    // (+yRot & +zRot) so held pistol/crossbow has full clearance from torso and hip.
-                    m.rightArm.y = 2.0f + breath * 0.11f;
-                    m.leftArm.y = 2.0f + breath * 0.10f;
+                    // Single-handed tactical pistol low-ready with organic weapon-check & breathing sway
+                    m.rightArm.y = 2.0f + bodyDrop + breathChest * 0.24f;
+                    m.leftArm.y = 2.0f + bodyDrop + breathChest * 0.20f;
 
-                    m.rightArm.xRot = -0.78f + breath * 0.024f - weaponShift * 0.08f;
-                    m.rightArm.yRot = 0.16f + breathSlow * 0.02f;
-                    m.rightArm.zRot = 0.16f;
+                    m.rightArm.xRot = -0.78f + breathChest * 0.048f - weaponCheck * 0.18f + smoothHeadPitch * 0.20f;
+                    m.rightArm.yRot = 0.16f + weightShift * 0.05f - weaponCheck * 0.14f + smoothHeadYaw * 0.15f;
+                    m.rightArm.zRot = 0.16f + breathChest * 0.030f + weaponCheck * 0.06f;
 
-                    m.leftArm.xRot = -0.18f - breath * 0.018f;
-                    m.leftArm.yRot = -0.12f;
-                    m.leftArm.zRot = -0.16f;
+                    // Off-hand relaxed counter-balance with subtle idle fingers/arm shift
+                    m.leftArm.xRot = -0.18f - breathChest * 0.038f + secondarySway * 0.05f - shoulderRelax * 0.06f;
+                    m.leftArm.yRot = -0.12f - weightShift * 0.045f;
+                    m.leftArm.zRot = -0.16f - breathChest * 0.030f - shoulderRelax * 0.04f;
                 }
-
-                float scanYaw = (lookLeftPulse * -0.26f) + (lookRightPulse * 0.22f);
-                m.head.yRot = 0.10f + scanYaw + smoothHeadYaw;
-                m.head.xRot = 0.02f + breath * 0.015f - weaponShift * 0.04f + smoothHeadPitch;
                 return rightThigh != null;
             }
             case SIT_ARMED_CAMPFIRE -> {
-                // Relaxed, confident seated silhouette on the spruce log
-                m.body.xRot = 0.06f + breath * 0.016f;
-                m.body.yRot = -0.12f + breathSlow * 0.025f;
-                m.head.y = 0.10f + breath * 0.11f;
+                // Casual, living seated posture by the campfire: gentle lean, breathing, foot swing
+                float leanForward = Mth.sin(t * 0.55f) * 0.045f + weaponCheck * 0.035f;
+                float bodyRise = breathChest * 0.16f;
+                m.body.y = bodyRise;
+                m.body.xRot = 0.06f + leanForward + breathChest * 0.034f;
+                m.body.yRot = -0.10f + weightShift * 0.055f + smoothHeadYaw * 0.20f;
+                m.body.zRot = secondarySway * 0.028f;
 
-                // Stylish asymmetric bent-knee sitting pose:
-                // - Right leg cocked slightly higher, shin bent cleanly ~90° downward off the log edge
-                // - Left leg splayed casually outward with relaxed bent knee & subtle idle foot sway
+                // Expressive gaze: alternating between warming fire glow, perimeter watch, and cursor
+                float fireGlancePitch = lookLeftPulse * 0.16f - lookRightPulse * 0.06f + weaponCheck * 0.10f;
+                float scanYaw = (lookLeftPulse * -0.24f) + (lookRightPulse * 0.30f) - (weaponCheck * 0.10f);
+                float headTilt = (lookLeftPulse * 0.065f) + (lookRightPulse * -0.075f)
+                        + secondarySway * 0.030f + smoothHeadYaw * 0.10f;
+
+                m.head.y = 0.08f + bodyRise - breathChest * 0.06f;
+                m.head.yRot = 0.08f + scanYaw + smoothHeadYaw * 0.80f;
+                m.head.xRot = 0.05f + fireGlancePitch - breathChest * 0.020f + smoothHeadPitch;
+                m.head.zRot = headTilt;
+
+                // Stylish asymmetric bent-knee sitting pose (positioned at log front edge -> zero clipping!)
                 if (rightThigh != null) {
                     rightThigh.setPos(-2.0f, 11.8f, 0.0f);
-                    rightThigh.setRotation(-1.60f, 0.28f, 0.06f);
-                    rightShin.setRotation(1.56f, 0.0f, 0.0f);
+                    rightThigh.setRotation(-1.52f + breathChest * 0.015f, 0.22f, 0.05f);
+                    rightShin.setRotation(1.45f - breathChest * 0.015f, 0.0f, 0.0f);
 
+                    // Left leg relaxed & gently swinging foot in a natural idle cadence
+                    float footSwing = Mth.sin(t * 1.35f) * 0.11f + Mth.sin(t * 0.62f) * 0.05f;
                     leftThigh.setPos(2.0f, 12.0f, 0.0f);
-                    leftThigh.setRotation(-1.24f, -0.34f, -0.10f);
-                    leftShin.setRotation(0.88f + Mth.sin(t * 1.15f) * 0.045f, 0.0f, 0.0f);
+                    leftThigh.setRotation(-1.32f + footSwing * 0.14f, -0.26f, -0.08f);
+                    leftShin.setRotation(0.95f + footSwing, 0.0f, 0.0f);
                 }
 
                 if (twoHanded) {
-                    m.rightArm.xRot = -0.72f + breath * 0.022f - weaponShift * 0.05f;
-                    m.rightArm.yRot = -0.16f;
-                    m.rightArm.zRot = 0.12f;
+                    m.rightArm.y = 2.0f + bodyRise + breathChest * 0.20f;
+                    m.leftArm.y = 2.0f + bodyRise + breathChest * 0.20f;
 
-                    m.leftArm.xRot = -0.80f + breath * 0.020f - weaponShift * 0.04f;
-                    m.leftArm.yRot = 0.50f;
-                    m.leftArm.zRot = -0.06f;
+                    m.rightArm.xRot = -0.72f + breathChest * 0.042f - weaponCheck * 0.10f;
+                    m.rightArm.yRot = -0.16f + weightShift * 0.035f;
+                    m.rightArm.zRot = 0.12f + breathChest * 0.022f;
+
+                    m.leftArm.xRot = -0.80f + breathChest * 0.038f - weaponCheck * 0.08f;
+                    m.leftArm.yRot = 0.50f - weightShift * 0.035f;
+                    m.leftArm.zRot = -0.06f - breathChest * 0.020f;
                 } else {
-                    // Right arm resting over raised right knee, weapon angled cleanly outward (zero thigh/torso clip)
-                    m.rightArm.xRot = -0.62f + breath * 0.022f - weaponShift * 0.07f;
-                    m.rightArm.yRot = 0.22f;
-                    m.rightArm.zRot = 0.20f;
+                    m.rightArm.y = 2.0f + bodyRise + breathChest * 0.22f;
+                    m.leftArm.y = 2.0f + bodyRise + breathChest * 0.18f;
 
-                    // Left arm braced casually back/outward on the spruce log
-                    m.leftArm.xRot = -0.26f + breath * 0.016f;
-                    m.leftArm.yRot = -0.18f + Mth.sin(t * 1.3f) * 0.025f;
-                    m.leftArm.zRot = -0.24f;
+                    // Right arm resting over knee with natural pistol inspection / breathing lift
+                    m.rightArm.xRot = -0.62f + breathChest * 0.042f - weaponCheck * 0.16f + smoothHeadPitch * 0.16f;
+                    m.rightArm.yRot = 0.22f - weaponCheck * 0.14f + weightShift * 0.04f + smoothHeadYaw * 0.14f;
+                    m.rightArm.zRot = 0.20f + breathChest * 0.026f + weaponCheck * 0.05f;
+
+                    // Left arm braced casually on the log, subtle shift with breathing
+                    m.leftArm.xRot = -0.26f + leanForward * 0.5f + breathChest * 0.030f;
+                    m.leftArm.yRot = -0.18f + secondarySway * 0.05f;
+                    m.leftArm.zRot = -0.24f - breathChest * 0.025f;
                 }
-
-                float fireGlancePitch = lookLeftPulse * 0.12f - lookRightPulse * 0.05f;
-                float scanYaw = (lookLeftPulse * -0.16f) + (lookRightPulse * 0.24f);
-                m.head.yRot = 0.10f + scanYaw + smoothHeadYaw;
-                m.head.xRot = 0.06f + fireGlancePitch + breath * 0.016f + smoothHeadPitch;
                 return rightThigh != null;
             }
             case STAND_WATCH -> {
-                m.body.xRot = 0.03f + breath * 0.015f;
-                m.body.yRot = -0.10f + breathSlow * 0.03f;
-                m.head.y = breath * 0.10f;
+                float bodyDrop = breathChest * 0.16f;
+                m.body.y = bodyDrop;
+                m.body.xRot = 0.03f + breathChest * 0.032f;
+                m.body.yRot = -0.10f + weightShift * 0.06f + smoothHeadYaw * 0.20f;
+                m.body.zRot = weightShift * 0.028f;
 
-                m.rightArm.xRot = -0.26f + breath * 0.022f;
-                m.rightArm.yRot = 0.10f;
-                m.rightArm.zRot = 0.12f;
-                m.leftArm.xRot = -0.34f - breath * 0.018f;
-                m.leftArm.yRot = -0.10f;
-                m.leftArm.zRot = -0.12f;
+                m.rightArm.y = 2.0f + bodyDrop + breathChest * 0.22f;
+                m.leftArm.y = 2.0f + bodyDrop + breathChest * 0.20f;
+                m.rightArm.xRot = -0.26f + breathChest * 0.042f + secondarySway * 0.04f;
+                m.rightArm.yRot = 0.10f + weightShift * 0.04f;
+                m.rightArm.zRot = 0.12f + breathChest * 0.028f;
+                m.leftArm.xRot = -0.34f - breathChest * 0.036f - secondarySway * 0.04f;
+                m.leftArm.yRot = -0.10f - weightShift * 0.04f;
+                m.leftArm.zRot = -0.12f - breathChest * 0.028f;
 
                 m.rightLeg.xRot = 0.10f;
                 m.rightLeg.yRot = 0.14f;
                 m.leftLeg.xRot = -0.08f;
                 m.leftLeg.yRot = -0.12f;
 
-                float scanYaw = (lookLeftPulse * -0.22f) + (lookRightPulse * 0.22f);
-                m.head.yRot = 0.06f + scanYaw + smoothHeadYaw;
-                m.head.xRot = -0.02f + breath * 0.015f + smoothHeadPitch;
+                float scanYaw = (lookLeftPulse * -0.30f) + (lookRightPulse * 0.28f);
+                m.head.y = bodyDrop - breathChest * 0.06f;
+                m.head.yRot = 0.06f + scanYaw + smoothHeadYaw * 0.80f;
+                m.head.xRot = -0.02f - breathChest * 0.020f + smoothHeadPitch;
+                m.head.zRot = (lookLeftPulse * -0.06f) + (lookRightPulse * 0.06f) + smoothHeadYaw * 0.08f;
                 return false;
             }
             case SIT_REST -> {
-                m.body.xRot = 0.08f + breath * 0.018f;
-                m.head.y = 0.14f + breath * 0.12f;
+                float bodyRise = breathChest * 0.16f;
+                m.body.y = bodyRise;
+                m.body.xRot = 0.08f + breathChest * 0.036f + secondarySway * 0.03f;
+                m.body.yRot = weightShift * 0.045f + smoothHeadYaw * 0.18f;
+                m.head.y = 0.12f + bodyRise - breathChest * 0.06f;
 
                 if (rightThigh != null) {
                     rightThigh.setPos(-2.0f, 11.9f, 0.0f);
-                    rightThigh.setRotation(-1.52f, 0.26f, 0.05f);
-                    rightShin.setRotation(1.42f, 0.0f, 0.0f);
+                    rightThigh.setRotation(-1.50f, 0.24f, 0.05f);
+                    rightShin.setRotation(1.40f, 0.0f, 0.0f);
 
+                    float footSwing = Mth.sin(t * 1.15f) * 0.09f;
                     leftThigh.setPos(2.0f, 12.0f, 0.0f);
-                    leftThigh.setRotation(-1.30f, -0.28f, -0.08f);
-                    leftShin.setRotation(0.96f + Mth.sin(t * 1.0f) * 0.035f, 0.0f, 0.0f);
+                    leftThigh.setRotation(-1.30f + footSwing * 0.12f, -0.26f, -0.08f);
+                    leftShin.setRotation(0.96f + footSwing, 0.0f, 0.0f);
                 }
 
-                m.rightArm.xRot = -0.36f + breath * 0.018f;
+                m.rightArm.y = 2.0f + bodyRise + breathChest * 0.20f;
+                m.leftArm.y = 2.0f + bodyRise + breathChest * 0.20f;
+                m.rightArm.xRot = -0.36f + breathChest * 0.036f;
                 m.rightArm.yRot = 0.14f;
-                m.rightArm.zRot = 0.16f;
-                m.leftArm.xRot = -0.38f + breath * 0.018f;
+                m.rightArm.zRot = 0.16f + breathChest * 0.022f;
+                m.leftArm.xRot = -0.38f + breathChest * 0.036f;
                 m.leftArm.yRot = -0.14f;
-                m.leftArm.zRot = -0.16f;
+                m.leftArm.zRot = -0.16f - breathChest * 0.022f;
 
-                m.head.yRot = smoothHeadYaw * 0.85f + (lookRightPulse * 0.18f);
-                m.head.xRot = 0.10f + breath * 0.018f + smoothHeadPitch;
+                m.head.yRot = smoothHeadYaw * 0.82f + (lookRightPulse * 0.24f) - (lookLeftPulse * 0.18f);
+                m.head.xRot = 0.10f - breathChest * 0.020f + smoothHeadPitch;
+                m.head.zRot = (lookRightPulse * -0.06f) + (lookLeftPulse * 0.05f);
                 return rightThigh != null;
             }
         }

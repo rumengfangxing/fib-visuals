@@ -2,6 +2,7 @@ package com.fibvisuals.client;
 
 import com.fibvisuals.FibVisuals;
 import com.fibvisuals.menu.FibTitleScreen;
+import com.fibvisuals.scene.MenuPlayerRenderer;
 import com.fibvisuals.scene.MenuSceneRenderer;
 import com.fibvisuals.theme.FibThemeConfig;
 import com.fibvisuals.theme.WallpaperRenderer;
@@ -14,9 +15,12 @@ import net.minecraftforge.client.event.ScreenEvent;
 import net.minecraftforge.eventbus.api.EventPriority;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
 import net.minecraftforge.fml.common.Mod;
+import net.minecraftforge.fml.event.lifecycle.FMLClientSetupEvent;
+import net.minecraftforge.fml.event.lifecycle.FMLLoadCompleteEvent;
 
 /**
- * Client-only event hooks for theme hot-reload and seamless TitleScreen takeover.
+ * Client-only event hooks for theme hot-reload, early player skin preloading,
+ * and seamless TitleScreen takeover.
  */
 public final class ClientVisualHooks {
     private static boolean allowVanillaTitleOnce = false;
@@ -29,6 +33,19 @@ public final class ClientVisualHooks {
 
     @Mod.EventBusSubscriber(modid = FibVisuals.MOD_ID, bus = Mod.EventBusSubscriber.Bus.MOD, value = Dist.CLIENT)
     public static final class ModBus {
+        @SubscribeEvent
+        public static void onClientSetup(FMLClientSetupEvent event) {
+            // Trigger local player skin download on the Render thread ~10-15s before TitleScreen opens
+            // (compatible with both vanilla SkinManager and CustomSkinLoader's ASM-patched FakeSkinManager).
+            event.enqueueWork(MenuPlayerRenderer::preloadLocalPlayerSkin);
+        }
+
+        @SubscribeEvent
+        public static void onLoadComplete(FMLLoadCompleteEvent event) {
+            // Idempotent safety retry if SkinManager was not ready during FMLClientSetupEvent.
+            event.enqueueWork(MenuPlayerRenderer::preloadLocalPlayerSkin);
+        }
+
         @SubscribeEvent
         public static void onRegisterReloadListeners(RegisterClientReloadListenersEvent event) {
             event.registerReloadListener((ResourceManagerReloadListener) (ResourceManager rm) -> {

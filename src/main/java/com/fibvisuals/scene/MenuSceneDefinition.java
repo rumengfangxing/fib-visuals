@@ -150,7 +150,7 @@ public final class MenuSceneDefinition {
     /**
      * Default Scene #1: Crimson Quarantine Perimeter (菌染封锁线)
      * High-tension crimson fungal atmosphere, intimate close-up hero framing,
-     * single-handed tactical pistol stance (TaCZ Glock 17 with crossbow fallback).
+     * single-handed tactical pistol stance (TaCZ Glock 17 direct Bedrock render, crossbow fallback).
      */
     public static MenuSceneDefinition defaultCrimsonPerimeter() {
         return new MenuSceneDefinition(
@@ -173,8 +173,9 @@ public final class MenuSceneDefinition {
 
     /**
      * Scene #2: Campfire Outpost (篝火营地)
-     * Warm amber wasteland refuge; player sits cleanly on top-front of the spruce log
-     * at (1, 1, 0) [top y=2.0, front edge z=1.0] with bent-knee legs hanging clear of the log.
+     * Warm amber wasteland refuge; player sits cleanly on the front edge of the spruce log
+     * at (1, 1, 0) [top y=2.0, front face z=1.0] so both bent knees sit at z > 1.15,
+     * completely clear of the log and campfire.
      */
     public static MenuSceneDefinition defaultCampfireOutpost() {
         return new MenuSceneDefinition(
@@ -182,11 +183,11 @@ public final class MenuSceneDefinition {
                 "篝火营地",
                 null,
                 "campfire_outpost",
-                -1.05f, 2.58f, 3.85f,
-                0.62f, 2.12f, 0.25f,
+                -1.05f, 2.58f, 3.90f,
+                0.66f, 2.12f, 0.35f,
                 42.0f, 0.26f,
-                1.62f, 1.44f, 0.62f,
-                152.0f, PlayerPose.SIT_ARMED_CAMPFIRE,
+                1.68f, 1.48f, 0.88f,
+                156.0f, PlayerPose.SIT_ARMED_CAMPFIRE,
                 "tacz:modern_kinetic_gun", "{GunId:\"tacz:glock_17\",GunDisplayId:\"tacz:glock_17_display\"}", "minecraft:iron_sword", false,
                 "", "", "",
                 0.15f, 1.35f, 0.65f, true,
