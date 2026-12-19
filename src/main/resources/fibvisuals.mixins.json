@@ -6,6 +6,7 @@
   "refmap": "fibvisuals.refmap.json",
   "mixins": [],
   "client": [
+    "LightTextureAccessor",
     "LoadingOverlayAccessor",
     "LoadingOverlayMixin",
     "MinecraftOverlayMixin",

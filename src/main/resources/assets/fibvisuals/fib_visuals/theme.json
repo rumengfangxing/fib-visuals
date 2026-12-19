@@ -3,6 +3,7 @@
   "enable_custom_title_screen": true,
   "enable_custom_loading_overlay": true,
   "enable_custom_dirt_background": true,
+  "enable_3d_menu_scene": true,
   "brand_title": "FUNGAL INFECTION",
   "brand_subtitle": "BLASPHEMY  //  PRE-RELEASE",
   "accent_color": "#FF1F1F",

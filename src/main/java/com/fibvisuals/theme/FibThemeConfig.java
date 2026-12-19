@@ -36,6 +36,7 @@ public final class FibThemeConfig {
     private boolean enableCustomTitleScreen = true;
     private boolean enableCustomLoadingOverlay = true;
     private boolean enableCustomDirtBackground = true;
+    private boolean enable3dMenuScene = true;
 
     private String brandTitle = "FUNGAL INFECTION";
     private String brandSubtitle = "BLASPHEMY  //  PRE-RELEASE";
@@ -110,6 +111,7 @@ public final class FibThemeConfig {
         enableCustomTitleScreen = getBool(root, "enable_custom_title_screen", true);
         enableCustomLoadingOverlay = getBool(root, "enable_custom_loading_overlay", true);
         enableCustomDirtBackground = getBool(root, "enable_custom_dirt_background", true);
+        enable3dMenuScene = getBool(root, "enable_3d_menu_scene", true);
         brandTitle = getStr(root, "brand_title", brandTitle);
         brandSubtitle = getStr(root, "brand_subtitle", brandSubtitle);
         accentColor = parseHexColor(getStr(root, "accent_color", "#FF1F1F"), 0xFFFF1F1F);
@@ -226,6 +228,7 @@ public final class FibThemeConfig {
     public boolean isEnableCustomTitleScreen() { return enableCustomTitleScreen; }
     public boolean isEnableCustomLoadingOverlay() { return enableCustomLoadingOverlay; }
     public boolean isEnableCustomDirtBackground() { return enableCustomDirtBackground; }
+    public boolean isEnable3dMenuScene() { return enable3dMenuScene; }
     public String getBrandTitle() { return brandTitle; }
     public String getBrandSubtitle() { return brandSubtitle; }
     public int getAccentColor() { return accentColor; }

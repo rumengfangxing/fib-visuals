@@ -2,6 +2,7 @@ package com.fibvisuals.client;
 
 import com.fibvisuals.FibVisuals;
 import com.fibvisuals.menu.FibTitleScreen;
+import com.fibvisuals.scene.MenuSceneRenderer;
 import com.fibvisuals.theme.FibThemeConfig;
 import com.fibvisuals.theme.WallpaperRenderer;
 import net.minecraft.client.gui.screens.TitleScreen;
@@ -33,6 +34,7 @@ public final class ClientVisualHooks {
             event.registerReloadListener((ResourceManagerReloadListener) (ResourceManager rm) -> {
                 WallpaperRenderer.get().invalidateCache();
                 FibThemeConfig.get().reload(rm);
+                MenuSceneRenderer.get().reload(rm);
             });
         }
     }
@@ -49,6 +51,8 @@ public final class ClientVisualHooks {
                     allowVanillaTitleOnce = false;
                     return;
                 }
+                FibVisuals.LOGGER.info("Replacing TitleScreen with FibTitleScreen (enable3dMenuScene={})",
+                        FibThemeConfig.get().isEnable3dMenuScene());
                 event.setNewScreen(new FibTitleScreen());
             }
         }

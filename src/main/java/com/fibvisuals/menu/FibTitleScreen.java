@@ -1,6 +1,7 @@
 package com.fibvisuals.menu;
 
 import com.fibvisuals.client.ClientVisualHooks;
+import com.fibvisuals.scene.MenuSceneRenderer;
 import com.fibvisuals.theme.FibThemeConfig;
 import com.fibvisuals.theme.WallpaperRenderer;
 import net.minecraft.client.Minecraft;
@@ -32,6 +33,7 @@ public class FibTitleScreen extends Screen {
     private boolean noticesExpanded = true;
     private int noticeToggleX, noticeToggleY, noticeToggleW, noticeToggleH;
     private int classicToggleX, classicToggleY, classicToggleW, classicToggleH;
+    private int sceneToggleX, sceneToggleY, sceneToggleW, sceneToggleH;
 
     private static final class NavButton {
         final String labelKey;
@@ -87,6 +89,12 @@ public class FibTitleScreen extends Screen {
         classicToggleH = 16;
         classicToggleX = width - classicToggleW - 22;
         classicToggleY = height - 24;
+
+        // Bottom-right 3D scene switcher button
+        sceneToggleW = 116;
+        sceneToggleH = 16;
+        sceneToggleX = classicToggleX - sceneToggleW - 8;
+        sceneToggleY = height - 24;
     }
 
     @Override
@@ -94,8 +102,12 @@ public class FibTitleScreen extends Screen {
         FibThemeConfig theme = FibThemeConfig.get();
         int accent = theme.getAccentColor();
 
-        // Live dynamic wallpaper (continuous from Stage 2)
-        WallpaperRenderer.get().render(g, width, height, mouseX, mouseY, 1.0f);
+        // Live 3D camp scene (with automatic fallback to 2D WallpaperRenderer)
+        boolean rendered3d = theme.isEnable3dMenuScene()
+                && MenuSceneRenderer.get().render(g, width, height, mouseX, mouseY);
+        if (!rendered3d) {
+            WallpaperRenderer.get().render(g, width, height, mouseX, mouseY, 1.0f);
+        }
 
         Font font = this.font;
         int leftX = Math.max(24, (int) (width * 0.065f));
@@ -157,6 +169,19 @@ public class FibTitleScreen extends Screen {
 
         // Bottom DLC extension badge strip
         renderDlcBar(g, font, theme);
+
+        // 3D Scene switcher toggle
+        if (theme.isEnable3dMenuScene() && MenuSceneRenderer.get().getSceneCount() > 1) {
+            boolean sceneHover = mouseX >= sceneToggleX && mouseX <= sceneToggleX + sceneToggleW
+                    && mouseY >= sceneToggleY && mouseY <= sceneToggleY + sceneToggleH;
+            g.fill(sceneToggleX, sceneToggleY, sceneToggleX + sceneToggleW, sceneToggleY + sceneToggleH,
+                    sceneHover ? 0xBB2A1116 : 0x77120C0F);
+            g.fill(sceneToggleX, sceneToggleY + sceneToggleH - 1, sceneToggleX + sceneToggleW, sceneToggleY + sceneToggleH,
+                    sceneHover ? accent : 0x66FF1F1F);
+            String sceneLabel = "场景: " + MenuSceneRenderer.get().getActiveScene().displayName();
+            g.drawString(font, sceneLabel, sceneToggleX + (sceneToggleW - font.width(sceneLabel)) / 2,
+                    sceneToggleY + 4, sceneHover ? 0xFFFFFFFF : 0xFFD9D1D4, false);
+        }
 
         // Classic vanilla UI toggle
         boolean classicHover = mouseX >= classicToggleX && mouseX <= classicToggleX + classicToggleW
@@ -227,6 +252,14 @@ public class FibTitleScreen extends Screen {
                     && mouseY >= noticeToggleY && mouseY <= noticeToggleY + noticeToggleH) {
                 playClick();
                 noticesExpanded = !noticesExpanded;
+                return true;
+            }
+            if (FibThemeConfig.get().isEnable3dMenuScene()
+                    && MenuSceneRenderer.get().getSceneCount() > 1
+                    && mouseX >= sceneToggleX && mouseX <= sceneToggleX + sceneToggleW
+                    && mouseY >= sceneToggleY && mouseY <= sceneToggleY + sceneToggleH) {
+                playClick();
+                MenuSceneRenderer.get().cycleScene(minecraft);
                 return true;
             }
             if (mouseX >= classicToggleX && mouseX <= classicToggleX + classicToggleW

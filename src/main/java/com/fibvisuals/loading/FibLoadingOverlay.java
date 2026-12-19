@@ -108,6 +108,9 @@ public class FibLoadingOverlay extends LoadingOverlay {
                 && fibMc.screen.getClass().getName().equals("com.fibvisuals.menu.FibTitleScreen");
         if (!fadingIntoFibTitle) {
             WallpaperRenderer.get().render(g, w, h, mouseX, mouseY, overlayAlpha);
+        } else if (theme.isEnable3dMenuScene()) {
+            int veilAlpha = Math.max(0, Math.min(255, Math.round(overlayAlpha * 235f)));
+            g.fill(0, 0, w, h, (veilAlpha << 24) | 0x0C090B);
         }
 
         // Progress calculation
