@@ -132,6 +132,8 @@ public final class MenuPlayerRenderer {
         }
 
         void reset() {
+            root.setPos(0.0f, 0.0f, 0.0f);
+            root.setRotation(0.0f, 0.0f, 0.0f);
             float armY = slim ? 2.5f : 2.0f;
             rightUpper.setPos(-5.0f, armY, 0.0f);
             rightUpper.setRotation(0.0f, 0.0f, 0.0f);
@@ -144,6 +146,7 @@ public final class MenuPlayerRenderer {
         }
 
         void translateToHand(HumanoidArm arm, PoseStack poseStack) {
+            root.translateAndRotate(poseStack);
             if (arm == HumanoidArm.RIGHT) {
                 rightUpper.translateAndRotate(poseStack);
                 rightForearm.translateAndRotate(poseStack);
@@ -342,10 +345,10 @@ public final class MenuPlayerRenderer {
             CubeDeformation pantsDeform = new CubeDeformation(0.25f);
 
             PartDefinition rThigh = root.addOrReplaceChild("right_thigh",
-                    CubeListBuilder.create().texOffs(0, 16).addBox(-2.0f, 0.0f, -2.0f, 4.0f, 6.0f, 4.0f),
+                    CubeListBuilder.create().texOffs(0, 16).addBox(-2.0f, -0.4f, -2.0f, 4.0f, 6.4f, 4.0f),
                     PartPose.offset(-1.9f, 12.0f, 0.0f));
             rThigh.addOrReplaceChild("right_thigh_pants",
-                    CubeListBuilder.create().texOffs(0, 32).addBox(-2.0f, 0.0f, -2.0f, 4.0f, 6.0f, 4.0f, pantsDeform),
+                    CubeListBuilder.create().texOffs(0, 32).addBox(-2.0f, -0.4f, -2.0f, 4.0f, 6.4f, 4.0f, pantsDeform),
                     PartPose.ZERO);
 
             PartDefinition rShin = rThigh.addOrReplaceChild("right_shin",
@@ -356,10 +359,10 @@ public final class MenuPlayerRenderer {
                     PartPose.ZERO);
 
             PartDefinition lThigh = root.addOrReplaceChild("left_thigh",
-                    CubeListBuilder.create().texOffs(16, 48).addBox(-2.0f, 0.0f, -2.0f, 4.0f, 6.0f, 4.0f),
+                    CubeListBuilder.create().texOffs(16, 48).addBox(-2.0f, -0.4f, -2.0f, 4.0f, 6.4f, 4.0f),
                     PartPose.offset(1.9f, 12.0f, 0.0f));
             lThigh.addOrReplaceChild("left_thigh_pants",
-                    CubeListBuilder.create().texOffs(0, 48).addBox(-2.0f, 0.0f, -2.0f, 4.0f, 6.0f, 4.0f, pantsDeform),
+                    CubeListBuilder.create().texOffs(0, 48).addBox(-2.0f, -0.4f, -2.0f, 4.0f, 6.4f, 4.0f, pantsDeform),
                     PartPose.ZERO);
 
             PartDefinition lShin = lThigh.addOrReplaceChild("left_shin",
@@ -966,6 +969,18 @@ public final class MenuPlayerRenderer {
                 applyClickReactionOverlay(m, arms, activeReaction, u);
             }
         }
+
+        // 3. Couple pelvis (articulatedLegsRoot) and shoulders (arms.root) strictly to m.body transform
+        //    so torso pitch/roll/twist NEVER causes waist detachment ("腰部脱模") or shoulder gaps!
+        if (articulatedLegsRoot != null) {
+            float hipOffsetX = -12.0f * Mth.sin(m.body.zRot);
+            float hipOffsetY = m.body.y + 12.0f * (Mth.cos(m.body.xRot) * Mth.cos(m.body.zRot) - 1.0f);
+            float hipOffsetZ = 12.0f * Mth.sin(m.body.xRot);
+            articulatedLegsRoot.setPos(hipOffsetX, hipOffsetY, hipOffsetZ);
+            articulatedLegsRoot.setRotation(0.0f, m.body.yRot * 0.78f, 0.0f);
+        }
+        arms.root.setPos(0.0f, m.body.y, 0.0f);
+        arms.root.setRotation(0.0f, m.body.yRot, m.body.zRot);
     }
 
     private void applyClickReactionOverlay(
