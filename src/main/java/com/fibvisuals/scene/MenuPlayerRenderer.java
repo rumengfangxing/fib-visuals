@@ -48,14 +48,17 @@ import java.util.UUID;
  * (explicitly setting model.young = false) with:
  * - Pre-TitleScreen skin preloading (FMLClientSetupEvent / FMLLoadCompleteEvent)
  * - Articulated knee-joint leg bones (thigh + shin + matching pants overlay from live 64x64 skin UV)
- * - Organic multi-layered human idle animations (breathing chain, weight shift, head tilts, weapon checks)
- * - Direct TaCZ GunDisplayInstance + BedrockGunModel rendering on TitleScreen (bypasses empty CommonAssetsManager)
+ * - Three completely distinct scene stances + rich procedural hand/arm choreography (no head mouse-tracking)
+ * - Hero-scaled direct TaCZ GunDisplayInstance + BedrockGunModel rendering on TitleScreen
  */
 public final class MenuPlayerRenderer {
     // Shared static skin cache so FMLClientSetupEvent preload is immediately available on TitleScreen frame 1
     private static volatile boolean skinPreloadRequested = false;
     private static volatile ResourceLocation cachedSkinLocation;
     private static volatile boolean cachedSlimModel = false;
+
+    // Hero scale multiplier so TaCZ pistols read crisply in 3D menu close-up
+    private static final float TACZ_HERO_GUN_SCALE = 1.48f;
 
     private PlayerModel<AbstractClientPlayer> wideModel;
     private PlayerModel<AbstractClientPlayer> slimPlayerModel;
@@ -71,9 +74,6 @@ public final class MenuPlayerRenderer {
     private final Map<String, Optional<DirectTaczModel>> directTaczCache = new HashMap<>();
     private final Set<String> failedCustomItems = new HashSet<>();
     private boolean loggedTaczProbe = false;
-
-    private float smoothHeadYaw = 0.0f;
-    private float smoothHeadPitch = 0.0f;
 
     /**
      * Direct TaCZ 3D Bedrock model handle resolved from ClientIndexManager.GUN_DISPLAY
@@ -234,7 +234,7 @@ public final class MenuPlayerRenderer {
         model.attackTime = 0.0f;
 
         resetModelParts(model);
-        boolean useArticulatedLegs = applyPoseAndIdleAnimation(model, scene, timeSec, normMouseX, normMouseY);
+        boolean useArticulatedLegs = applyPoseAndIdleAnimation(model, scene, timeSec);
         syncOuterLayers(model);
 
         if (useArticulatedLegs && articulatedLegsRoot != null) {
@@ -286,7 +286,6 @@ public final class MenuPlayerRenderer {
         boolean primaryFailed = failedCustomItems.contains(cacheKey);
 
         // Path 1: Direct TaCZ BedrockGunModel rendering on TitleScreen
-        // (bypasses TimelessAPI.getGunDisplay(ItemStack) which fails when CommonAssetsManager is empty before world load)
         if (!primaryFailed && isTaczGunId(itemId)) {
             Optional<DirectTaczModel> directOpt = directTaczCache.computeIfAbsent(cacheKey,
                     k -> resolveDirectTaczModel(itemId, snbt));
@@ -354,13 +353,6 @@ public final class MenuPlayerRenderer {
         return loc != null && "tacz".equals(loc.getNamespace()) && loc.getPath().contains("gun");
     }
 
-    /**
-     * Resolves a TaCZ GunDisplayInstance directly from ClientIndexManager / TimelessAPI.getGunDisplay(RL, RL).
-     * Per MCModderAnchor/TACZ 1.20.1 source:
-     * - TimelessAPI.getGunDisplay(ItemStack) fails on TitleScreen because CommonAssetsManager is empty before world load.
-     * - ClientIndexManager.GUN_DISPLAY IS already loaded during client resource reload.
-     * - TimelessAPI.getGunDisplay(ResourceLocation displayId, ResourceLocation fallbackGunId) skips CommonAssetsManager!
-     */
     @SuppressWarnings("unchecked")
     private Optional<DirectTaczModel> resolveDirectTaczModel(String itemId, String snbt) {
         try {
@@ -401,7 +393,6 @@ public final class MenuPlayerRenderer {
                     {"tacz:m1911", "tacz:m1911_display"}
             };
 
-            // Strategy 1: TimelessAPI.getGunDisplay(displayId, gunId) (bypasses CommonAssetsManager!)
             if (getGunDisplayByIds != null) {
                 for (String[] pair : candidates) {
                     ResourceLocation gId = ResourceLocation.tryParse(pair[0]);
@@ -418,13 +409,11 @@ public final class MenuPlayerRenderer {
                 }
             }
 
-            // Strategy 2: Scan ClientIndexManager.GUN_DISPLAY map directly for any loaded pistol display
             try {
                 Class<?> clientIndexManager = Class.forName("com.tacz.guns.client.resource.ClientIndexManager");
                 Field gunDisplayField = clientIndexManager.getField("GUN_DISPLAY");
                 Map<ResourceLocation, Object> gunDisplayMap = (Map<ResourceLocation, Object>) gunDisplayField.get(null);
                 if (gunDisplayMap != null && !gunDisplayMap.isEmpty()) {
-                    // First pass: look for preferred or common pistol names
                     for (Map.Entry<ResourceLocation, Object> entry : gunDisplayMap.entrySet()) {
                         String path = entry.getKey().getPath().toLowerCase();
                         if (path.contains("glock") || path.contains("pistol") || path.contains("cz75")
@@ -497,7 +486,7 @@ public final class MenuPlayerRenderer {
 
     /**
      * Renders the resolved TaCZ BedrockGunModel directly in hand space using GunItemTransforms.apply(...)
-     * and BedrockGunModel.render(...), completely bypassing GunItemRendererWrapper's CommonAssetsManager gate.
+     * plus a 1.48x hero menu scale boost around the grip pivot so the pistol silhouette reads clearly.
      */
     private boolean renderDirectTaczGun(
             DirectTaczModel direct,
@@ -518,7 +507,7 @@ public final class MenuPlayerRenderer {
             model.translateToHand(arm, poseStack);
             poseStack.mulPose(Axis.XP.rotationDegrees(-90.0f));
             poseStack.mulPose(Axis.YP.rotationDegrees(180.0f));
-            poseStack.translate((isLeft ? -1 : 1) / 16.0f, 0.125f, -0.625f);
+            poseStack.translate((isLeft ? -1 : 1) / 16.0f, 0.145f, -0.65f);
             // Match ItemRenderer.render() pre-translation expected by GunItemTransforms.apply()
             poseStack.translate(-0.5f, -0.5f, -0.5f);
 
@@ -547,6 +536,11 @@ public final class MenuPlayerRenderer {
                 poseStack.scale(-1.0f, -1.0f, 1.0f);
             }
 
+            // Hero close-up scale boost centered on TaCZ's grip pivot (0, 1.5, 0)
+            poseStack.translate(0.0f, 1.5f, 0.0f);
+            poseStack.scale(TACZ_HERO_GUN_SCALE, TACZ_HERO_GUN_SCALE, TACZ_HERO_GUN_SCALE);
+            poseStack.translate(0.0f, -1.5f, 0.0f);
+
             RenderType renderType = RenderType.entityCutout(direct.texture);
             if (!invokeBedrockGunRender(direct.gunModel, poseStack, direct.stack, ctx, renderType, packedLight, bufferSource)) {
                 failedCustomItems.add(cacheKey);
@@ -572,7 +566,6 @@ public final class MenuPlayerRenderer {
             MultiBufferSource bufferSource
     ) throws Exception {
         Class<?> cls = gunModel.getClass();
-        // Preferred: 7-arg overload with explicit MultiBufferSource (TaCZ 1.2.0)
         try {
             Method m7 = cls.getMethod("render",
                     PoseStack.class, ItemStack.class, ItemDisplayContext.class,
@@ -581,7 +574,6 @@ public final class MenuPlayerRenderer {
             return true;
         } catch (NoSuchMethodException ignored) {
         }
-        // Fallback: 11-arg overload with RGBA + MultiBufferSource
         try {
             Method m11 = cls.getMethod("render",
                     PoseStack.class, ItemStack.class, ItemDisplayContext.class,
@@ -592,7 +584,6 @@ public final class MenuPlayerRenderer {
             return true;
         } catch (NoSuchMethodException ignored) {
         }
-        // Fallback: 6-arg overload (TaCZ 1.1.x)
         try {
             Method m6 = cls.getMethod("render",
                     PoseStack.class, ItemStack.class, ItemDisplayContext.class,
@@ -640,20 +631,17 @@ public final class MenuPlayerRenderer {
     }
 
     /**
-     * Applies pose & organic, multi-layered human idle animation.
-     * Uses coprime rhythms (breathing ~3.4s, weight-shift ~9.2s, vigilance/check ~7.8s & 11.3s)
-     * plus expressive head tilts and coupled torso+weapon mouse tracking so the character feels alive.
+     * Applies 3 completely distinct scene stances + rich procedural hand/arm choreography.
+     * Head mouse-tracking is intentionally disabled so gaze stays cinematic and never jerks toward UI buttons.
      *
      * @return true when articulated bent-knee leg bones should be rendered in place of stiff vanilla legs.
      */
     private boolean applyPoseAndIdleAnimation(
             PlayerModel<AbstractClientPlayer> m,
             MenuSceneDefinition scene,
-            float t,
-            float normMouseX,
-            float normMouseY
+            float t
     ) {
-        // Layer 1: Natural asymmetric human breathing (inhale slightly quicker than exhale, ~3.4s period)
+        // Layer 1: Natural asymmetric human breathing (~3.4s period)
         float breathPhase = t * 1.85f;
         float breath = Mth.sin(breathPhase) + 0.22f * Mth.sin(breathPhase * 2.0f - 0.5f);
         float breathChest = breath * 0.85f;
@@ -662,176 +650,177 @@ public final class MenuPlayerRenderer {
         float weightShift = Mth.sin(t * 0.68f);
         float secondarySway = Mth.cos(t * 0.43f + 0.7f);
 
-        // Layer 3: Non-repeating organic micro-actions across two coprime cycles (7.8s & 11.3s)
-        float cycleA = (t % 7.8f) / 7.8f;
-        float cycleB = (t % 11.3f) / 11.3f;
-        float lookLeftPulse = smoothPulse(cycleA, 0.10f, 0.28f, 0.46f);
-        float lookRightPulse = smoothPulse(cycleA, 0.58f, 0.74f, 0.92f);
-        float weaponCheck = smoothPulse(cycleB, 0.24f, 0.42f, 0.62f);
-        float shoulderRelax = smoothPulse(cycleB, 0.68f, 0.80f, 0.95f);
+        // Layer 3: Multi-beat non-repeating choreography across coprime cycles (7.8s, 10.7s, 13.4s)
+        float cycleScan = (t % 7.8f) / 7.8f;
+        float cycleAction = (t % 10.7f) / 10.7f;
+        float cycleGesture = (t % 13.4f) / 13.4f;
 
-        // Layer 4: Smooth mouse gaze tracking with subtle upper-body & weapon follow-through
-        float targetYaw = Mth.clamp(normMouseX * 0.42f, -0.46f, 0.46f);
-        float targetPitch = Mth.clamp(normMouseY * 0.24f, -0.26f, 0.28f);
-        smoothHeadYaw += (targetYaw - smoothHeadYaw) * 0.085f;
-        smoothHeadPitch += (targetPitch - smoothHeadPitch) * 0.085f;
+        float lookLeftPulse = smoothPulse(cycleScan, 0.08f, 0.28f, 0.46f);
+        float lookRightPulse = smoothPulse(cycleScan, 0.56f, 0.74f, 0.92f);
+        float actionBeatA = smoothPulse(cycleAction, 0.14f, 0.34f, 0.56f);
+        float actionBeatB = smoothPulse(cycleAction, 0.62f, 0.78f, 0.94f);
+        float gestureBeat = smoothPulse(cycleGesture, 0.22f, 0.45f, 0.70f);
 
         boolean twoHanded = scene.twoHanded();
 
         switch (scene.playerPose()) {
             case STAND_TACTICAL -> {
-                // Organic breathing + weight shift through torso & hips
-                float bodyDrop = Mth.clamp(breathChest * 0.18f + Math.abs(weightShift) * 0.14f, -0.25f, 0.35f);
+                // === SCENE 1: TWO-HANDED TACTICAL PISTOL WEAVER / SIGHT-CHECK STANCE ===
+                // actionBeatA = raise pistol into crisp high-ready sight alignment & sweep
+                // actionBeatB = tilt pistol inward to inspect slide/chamber while off-hand checks mag/grip
+                float bodyDrop = Mth.clamp(breathChest * 0.18f + Math.abs(weightShift) * 0.14f + actionBeatA * 0.18f, -0.20f, 0.45f);
                 m.body.y = bodyDrop;
-                m.body.yRot = -0.16f + weightShift * 0.065f + smoothHeadYaw * 0.22f;
-                m.body.xRot = 0.045f + breathChest * 0.036f + weaponCheck * 0.03f;
-                m.body.zRot = weightShift * 0.032f;
+                m.body.yRot = -0.22f + weightShift * 0.06f + (lookRightPulse - lookLeftPulse) * 0.08f;
+                m.body.xRot = 0.06f + breathChest * 0.036f + actionBeatA * 0.04f;
+                m.body.zRot = weightShift * 0.030f;
 
-                // Head counter-stabilizes chest breathing while scanning + expressive natural head tilt (zRot)
-                float scanYaw = (lookLeftPulse * -0.34f) + (lookRightPulse * 0.28f) - (weaponCheck * 0.12f);
-                float scanPitch = (lookLeftPulse * -0.05f) + (lookRightPulse * 0.04f) + (weaponCheck * 0.14f);
+                float scanYaw = (lookLeftPulse * -0.34f) + (lookRightPulse * 0.30f) - (actionBeatB * 0.14f);
+                float scanPitch = (lookLeftPulse * -0.04f) + (lookRightPulse * 0.03f) + (actionBeatB * 0.18f) - (actionBeatA * 0.05f);
                 float headTilt = (lookLeftPulse * -0.075f) + (lookRightPulse * 0.065f)
-                        + (weaponCheck * 0.055f) + weightShift * 0.025f + smoothHeadYaw * 0.10f;
+                        + (actionBeatA * 0.09f) + (actionBeatB * 0.06f);
 
                 m.head.y = bodyDrop - breathChest * 0.08f;
-                m.head.yRot = 0.08f + scanYaw + smoothHeadYaw * 0.78f;
-                m.head.xRot = 0.02f - breathChest * 0.022f + scanPitch + smoothHeadPitch;
+                m.head.yRot = 0.14f + scanYaw;
+                m.head.xRot = 0.02f - breathChest * 0.022f + scanPitch;
                 m.head.zRot = headTilt;
 
-                // Articulated braced combat stance with subtle weight-transfer knee flex
+                // Braced combat stance with active weight-transfer knee flex
                 if (rightThigh != null) {
-                    float flexL = 0.18f + Math.max(0.0f, weightShift) * 0.08f + breathChest * 0.02f;
-                    float flexR = 0.14f + Math.max(0.0f, -weightShift) * 0.08f + breathChest * 0.02f;
+                    float flexL = 0.22f + Math.max(0.0f, weightShift) * 0.09f + actionBeatA * 0.08f;
+                    float flexR = 0.16f + Math.max(0.0f, -weightShift) * 0.09f + actionBeatA * 0.06f;
 
                     leftThigh.setPos(1.9f, 12.0f + bodyDrop * 0.45f, 0.0f);
-                    leftThigh.setRotation(-0.20f - flexL * 0.35f, -0.16f + weightShift * 0.03f, -0.05f);
+                    leftThigh.setRotation(-0.24f - flexL * 0.35f, -0.18f, -0.06f);
                     leftShin.setRotation(flexL, 0.0f, 0.0f);
 
                     rightThigh.setPos(-1.9f, 12.0f + bodyDrop * 0.45f, 0.0f);
-                    rightThigh.setRotation(0.10f - flexR * 0.25f, 0.18f + weightShift * 0.03f, 0.05f);
+                    rightThigh.setRotation(0.12f - flexR * 0.25f, 0.20f, 0.06f);
                     rightShin.setRotation(flexR, 0.0f, 0.0f);
                 }
 
                 if (twoHanded) {
-                    m.rightArm.y = 2.0f + bodyDrop + breathChest * 0.22f;
-                    m.leftArm.y = 2.0f + bodyDrop + breathChest * 0.22f;
+                    float sweepYaw = (lookRightPulse * 0.16f) - (lookLeftPulse * 0.14f);
+                    m.rightArm.y = 2.0f + bodyDrop + breathChest * 0.22f - actionBeatA * 0.25f;
+                    m.leftArm.y = 2.0f + bodyDrop + breathChest * 0.22f - actionBeatA * 0.22f;
 
-                    m.rightArm.xRot = -0.86f + breathChest * 0.045f - weaponCheck * 0.14f + smoothHeadPitch * 0.18f;
-                    m.rightArm.yRot = -0.22f + weightShift * 0.045f + smoothHeadYaw * 0.16f;
-                    m.rightArm.zRot = 0.10f + breathChest * 0.025f;
+                    // Right arm: low-ready -> lifts smoothly into aimed sightline (actionBeatA) -> tilts inward for slide check (actionBeatB)
+                    m.rightArm.xRot = -0.92f + breathChest * 0.042f - actionBeatA * 0.46f - actionBeatB * 0.24f;
+                    m.rightArm.yRot = -0.18f + sweepYaw - actionBeatA * 0.08f - actionBeatB * 0.22f;
+                    m.rightArm.zRot = 0.10f + breathChest * 0.024f + actionBeatB * 0.28f;
 
-                    m.leftArm.xRot = -0.94f + breathChest * 0.040f - weaponCheck * 0.12f + smoothHeadPitch * 0.18f;
-                    m.leftArm.yRot = 0.56f - weightShift * 0.045f + smoothHeadYaw * 0.16f;
-                    m.leftArm.zRot = -0.06f - breathChest * 0.020f;
+                    // Left support hand: cups pistol grip during aim, drops slightly to check mag/belt during actionBeatB
+                    m.leftArm.xRot = -0.96f + breathChest * 0.038f - actionBeatA * 0.44f + actionBeatB * 0.42f;
+                    m.leftArm.yRot = 0.56f + sweepYaw * 0.8f + actionBeatA * 0.08f - actionBeatB * 0.32f;
+                    m.leftArm.zRot = -0.06f - breathChest * 0.020f - actionBeatB * 0.16f;
                 } else {
-                    // Single-handed tactical pistol low-ready with organic weapon-check & breathing sway
                     m.rightArm.y = 2.0f + bodyDrop + breathChest * 0.24f;
                     m.leftArm.y = 2.0f + bodyDrop + breathChest * 0.20f;
 
-                    m.rightArm.xRot = -0.78f + breathChest * 0.048f - weaponCheck * 0.18f + smoothHeadPitch * 0.20f;
-                    m.rightArm.yRot = 0.16f + weightShift * 0.05f - weaponCheck * 0.14f + smoothHeadYaw * 0.15f;
-                    m.rightArm.zRot = 0.16f + breathChest * 0.030f + weaponCheck * 0.06f;
+                    m.rightArm.xRot = -0.78f + breathChest * 0.048f - actionBeatA * 0.36f - actionBeatB * 0.20f;
+                    m.rightArm.yRot = 0.16f + weightShift * 0.05f - actionBeatB * 0.22f;
+                    m.rightArm.zRot = 0.16f + breathChest * 0.030f + actionBeatB * 0.24f;
 
-                    // Off-hand relaxed counter-balance with subtle idle fingers/arm shift
-                    m.leftArm.xRot = -0.18f - breathChest * 0.038f + secondarySway * 0.05f - shoulderRelax * 0.06f;
-                    m.leftArm.yRot = -0.12f - weightShift * 0.045f;
-                    m.leftArm.zRot = -0.16f - breathChest * 0.030f - shoulderRelax * 0.04f;
+                    m.leftArm.xRot = -0.18f - breathChest * 0.038f - gestureBeat * 0.32f;
+                    m.leftArm.yRot = -0.12f + gestureBeat * 0.20f;
+                    m.leftArm.zRot = -0.16f - breathChest * 0.030f;
                 }
                 return rightThigh != null;
             }
             case SIT_ARMED_CAMPFIRE -> {
-                // Casual, living seated posture by the campfire: gentle lean, breathing, foot swing
-                float leanForward = Mth.sin(t * 0.55f) * 0.045f + weaponCheck * 0.035f;
+                // === SCENE 2: RELAXED BENT-KNEE SITTING BY CAMPFIRE ===
+                // gestureBeat = left hand reaches out to warm by the campfire flames, hovers gently, then rests back on log
+                // actionBeatA = right hand lifts pistol off knee, tilts sideways to inspect slide/chamber, then lowers
+                float leanForward = Mth.sin(t * 0.55f) * 0.045f + gestureBeat * 0.075f + actionBeatA * 0.035f;
                 float bodyRise = breathChest * 0.16f;
                 m.body.y = bodyRise;
                 m.body.xRot = 0.06f + leanForward + breathChest * 0.034f;
-                m.body.yRot = -0.10f + weightShift * 0.055f + smoothHeadYaw * 0.20f;
-                m.body.zRot = secondarySway * 0.028f;
+                m.body.yRot = -0.10f + weightShift * 0.055f + gestureBeat * 0.08f;
+                m.body.zRot = secondarySway * 0.028f - gestureBeat * 0.03f;
 
-                // Expressive gaze: alternating between warming fire glow, perimeter watch, and cursor
-                float fireGlancePitch = lookLeftPulse * 0.16f - lookRightPulse * 0.06f + weaponCheck * 0.10f;
-                float scanYaw = (lookLeftPulse * -0.24f) + (lookRightPulse * 0.30f) - (weaponCheck * 0.10f);
-                float headTilt = (lookLeftPulse * 0.065f) + (lookRightPulse * -0.075f)
-                        + secondarySway * 0.030f + smoothHeadYaw * 0.10f;
+                float fireGlancePitch = lookLeftPulse * 0.16f - lookRightPulse * 0.06f + actionBeatA * 0.18f + gestureBeat * 0.12f;
+                float scanYaw = (lookLeftPulse * -0.22f) + (lookRightPulse * 0.30f) - (actionBeatA * 0.14f) + (gestureBeat * 0.12f);
+                float headTilt = (lookLeftPulse * 0.065f) + (lookRightPulse * -0.075f) + (actionBeatA * -0.08f) + secondarySway * 0.030f;
 
                 m.head.y = 0.08f + bodyRise - breathChest * 0.06f;
-                m.head.yRot = 0.08f + scanYaw + smoothHeadYaw * 0.80f;
-                m.head.xRot = 0.05f + fireGlancePitch - breathChest * 0.020f + smoothHeadPitch;
+                m.head.yRot = 0.08f + scanYaw;
+                m.head.xRot = 0.05f + fireGlancePitch - breathChest * 0.020f;
                 m.head.zRot = headTilt;
 
-                // Stylish asymmetric bent-knee sitting pose (positioned at log front edge -> zero clipping!)
                 if (rightThigh != null) {
                     rightThigh.setPos(-2.0f, 11.8f, 0.0f);
                     rightThigh.setRotation(-1.52f + breathChest * 0.015f, 0.22f, 0.05f);
                     rightShin.setRotation(1.45f - breathChest * 0.015f, 0.0f, 0.0f);
 
-                    // Left leg relaxed & gently swinging foot in a natural idle cadence
-                    float footSwing = Mth.sin(t * 1.35f) * 0.11f + Mth.sin(t * 0.62f) * 0.05f;
+                    float footSwing = Mth.sin(t * 1.35f) * 0.12f + Mth.sin(t * 0.62f) * 0.05f;
                     leftThigh.setPos(2.0f, 12.0f, 0.0f);
                     leftThigh.setRotation(-1.32f + footSwing * 0.14f, -0.26f, -0.08f);
                     leftShin.setRotation(0.95f + footSwing, 0.0f, 0.0f);
                 }
 
-                if (twoHanded) {
-                    m.rightArm.y = 2.0f + bodyRise + breathChest * 0.20f;
-                    m.leftArm.y = 2.0f + bodyRise + breathChest * 0.20f;
+                m.rightArm.y = 2.0f + bodyRise + breathChest * 0.22f - actionBeatA * 0.22f;
+                m.leftArm.y = 2.0f + bodyRise + breathChest * 0.18f;
 
-                    m.rightArm.xRot = -0.72f + breathChest * 0.042f - weaponCheck * 0.10f;
-                    m.rightArm.yRot = -0.16f + weightShift * 0.035f;
-                    m.rightArm.zRot = 0.12f + breathChest * 0.022f;
+                // Right arm: rests on knee -> smoothly raises & tilts Glock sideways to inspect (actionBeatA)
+                m.rightArm.xRot = -0.62f + breathChest * 0.042f - actionBeatA * 0.56f;
+                m.rightArm.yRot = 0.22f - actionBeatA * 0.36f + weightShift * 0.04f;
+                m.rightArm.zRot = 0.20f + breathChest * 0.026f + actionBeatA * 0.34f;
 
-                    m.leftArm.xRot = -0.80f + breathChest * 0.038f - weaponCheck * 0.08f;
-                    m.leftArm.yRot = 0.50f - weightShift * 0.035f;
-                    m.leftArm.zRot = -0.06f - breathChest * 0.020f;
-                } else {
-                    m.rightArm.y = 2.0f + bodyRise + breathChest * 0.22f;
-                    m.leftArm.y = 2.0f + bodyRise + breathChest * 0.18f;
-
-                    // Right arm resting over knee with natural pistol inspection / breathing lift
-                    m.rightArm.xRot = -0.62f + breathChest * 0.042f - weaponCheck * 0.16f + smoothHeadPitch * 0.16f;
-                    m.rightArm.yRot = 0.22f - weaponCheck * 0.14f + weightShift * 0.04f + smoothHeadYaw * 0.14f;
-                    m.rightArm.zRot = 0.20f + breathChest * 0.026f + weaponCheck * 0.05f;
-
-                    // Left arm braced casually on the log, subtle shift with breathing
-                    m.leftArm.xRot = -0.26f + leanForward * 0.5f + breathChest * 0.030f;
-                    m.leftArm.yRot = -0.18f + secondarySway * 0.05f;
-                    m.leftArm.zRot = -0.24f - breathChest * 0.025f;
-                }
+                // Left arm: casually braced on log -> reaches forward toward campfire to warm hand (gestureBeat)
+                float warmHover = Mth.sin(t * 3.2f) * 0.055f * gestureBeat;
+                m.leftArm.xRot = -0.26f + leanForward * 0.4f + breathChest * 0.030f - gestureBeat * 0.72f + warmHover;
+                m.leftArm.yRot = -0.18f + secondarySway * 0.05f + gestureBeat * 0.42f;
+                m.leftArm.zRot = -0.24f - breathChest * 0.025f + gestureBeat * 0.16f;
                 return rightThigh != null;
             }
             case STAND_WATCH -> {
-                float bodyDrop = breathChest * 0.16f;
+                // === SCENE 3: HIGH-PORT / TEMPLE-INDEX SPEC-OPS SENTRY STANCE ===
+                // Completely distinct silhouette from Scene #1:
+                // - Right hand holds pistol up at shoulder/chest high-port (barrel angled cleanly up-forward)
+                // - Left hand rests near hip/belt and periodically raises to check shoulder/collar comms radio (gestureBeat)
+                // - Asymmetric relaxed weight-bearing stance with bent right knee
+                float bodyDrop = breathChest * 0.16f + Math.abs(weightShift) * 0.10f;
                 m.body.y = bodyDrop;
-                m.body.xRot = 0.03f + breathChest * 0.032f;
-                m.body.yRot = -0.10f + weightShift * 0.06f + smoothHeadYaw * 0.20f;
-                m.body.zRot = weightShift * 0.028f;
+                m.body.xRot = 0.02f + breathChest * 0.032f - actionBeatB * 0.03f;
+                m.body.yRot = 0.18f + weightShift * 0.065f;
+                m.body.zRot = -0.035f + weightShift * 0.035f;
 
-                m.rightArm.y = 2.0f + bodyDrop + breathChest * 0.22f;
-                m.leftArm.y = 2.0f + bodyDrop + breathChest * 0.20f;
-                m.rightArm.xRot = -0.26f + breathChest * 0.042f + secondarySway * 0.04f;
-                m.rightArm.yRot = 0.10f + weightShift * 0.04f;
-                m.rightArm.zRot = 0.12f + breathChest * 0.028f;
-                m.leftArm.xRot = -0.34f - breathChest * 0.036f - secondarySway * 0.04f;
-                m.leftArm.yRot = -0.10f - weightShift * 0.04f;
-                m.leftArm.zRot = -0.12f - breathChest * 0.028f;
+                // Articulated asymmetric sentry legs (weight on left leg, right leg stepped slightly out & relaxed)
+                if (rightThigh != null) {
+                    leftThigh.setPos(1.9f, 12.0f + bodyDrop * 0.4f, 0.0f);
+                    leftThigh.setRotation(-0.04f, -0.08f, -0.04f);
+                    leftShin.setRotation(0.06f + Math.max(0.0f, weightShift) * 0.05f, 0.0f, 0.0f);
 
-                m.rightLeg.xRot = 0.10f;
-                m.rightLeg.yRot = 0.14f;
-                m.leftLeg.xRot = -0.08f;
-                m.leftLeg.yRot = -0.12f;
+                    rightThigh.setPos(-1.9f, 12.0f + bodyDrop * 0.4f, 0.0f);
+                    rightThigh.setRotation(-0.26f + weightShift * 0.04f, 0.24f, 0.10f);
+                    rightShin.setRotation(0.32f - weightShift * 0.04f, 0.0f, 0.0f);
+                }
 
-                float scanYaw = (lookLeftPulse * -0.30f) + (lookRightPulse * 0.28f);
+                // Right arm: iconic high-port shoulder-index pistol hold -> occasionally lowers into ready sweep (actionBeatA)
+                m.rightArm.y = 2.0f + bodyDrop + breathChest * 0.22f - (1.0f - actionBeatA) * 0.15f;
+                m.rightArm.xRot = -1.62f + breathChest * 0.045f + actionBeatA * 0.72f - actionBeatB * 0.14f;
+                m.rightArm.yRot = 0.24f - actionBeatA * 0.20f + weightShift * 0.04f;
+                m.rightArm.zRot = 0.28f + breathChest * 0.028f - actionBeatA * 0.14f;
+
+                // Left arm: relaxed at hip/belt -> periodically raises to touch collar/shoulder radio (gestureBeat)
+                m.leftArm.y = 2.0f + bodyDrop + breathChest * 0.18f;
+                m.leftArm.xRot = -0.22f - breathChest * 0.032f - gestureBeat * 1.42f + secondarySway * 0.04f;
+                m.leftArm.yRot = -0.14f + gestureBeat * 0.68f;
+                m.leftArm.zRot = -0.26f - breathChest * 0.026f + gestureBeat * 0.36f;
+
+                // Head: calm sentry surveillance + slight nod during radio check (gestureBeat)
+                float radioNod = Mth.sin(gestureBeat * Mth.PI * 2.0f) * 0.07f * gestureBeat;
+                float scanYaw = (lookLeftPulse * -0.32f) + (lookRightPulse * 0.28f) + (gestureBeat * -0.14f);
                 m.head.y = bodyDrop - breathChest * 0.06f;
-                m.head.yRot = 0.06f + scanYaw + smoothHeadYaw * 0.80f;
-                m.head.xRot = -0.02f - breathChest * 0.020f + smoothHeadPitch;
-                m.head.zRot = (lookLeftPulse * -0.06f) + (lookRightPulse * 0.06f) + smoothHeadYaw * 0.08f;
-                return false;
+                m.head.yRot = -0.14f + scanYaw;
+                m.head.xRot = -0.02f - breathChest * 0.020f + radioNod + actionBeatA * 0.06f;
+                m.head.zRot = (lookLeftPulse * -0.065f) + (lookRightPulse * 0.065f) + (gestureBeat * 0.09f);
+                return rightThigh != null;
             }
             case SIT_REST -> {
                 float bodyRise = breathChest * 0.16f;
                 m.body.y = bodyRise;
                 m.body.xRot = 0.08f + breathChest * 0.036f + secondarySway * 0.03f;
-                m.body.yRot = weightShift * 0.045f + smoothHeadYaw * 0.18f;
+                m.body.yRot = weightShift * 0.045f;
                 m.head.y = 0.12f + bodyRise - breathChest * 0.06f;
 
                 if (rightThigh != null) {
@@ -839,7 +828,7 @@ public final class MenuPlayerRenderer {
                     rightThigh.setRotation(-1.50f, 0.24f, 0.05f);
                     rightShin.setRotation(1.40f, 0.0f, 0.0f);
 
-                    float footSwing = Mth.sin(t * 1.15f) * 0.09f;
+                    float footSwing = Mth.sin(t * 1.15f) * 0.10f;
                     leftThigh.setPos(2.0f, 12.0f, 0.0f);
                     leftThigh.setRotation(-1.30f + footSwing * 0.12f, -0.26f, -0.08f);
                     leftShin.setRotation(0.96f + footSwing, 0.0f, 0.0f);
@@ -847,15 +836,15 @@ public final class MenuPlayerRenderer {
 
                 m.rightArm.y = 2.0f + bodyRise + breathChest * 0.20f;
                 m.leftArm.y = 2.0f + bodyRise + breathChest * 0.20f;
-                m.rightArm.xRot = -0.36f + breathChest * 0.036f;
+                m.rightArm.xRot = -0.36f + breathChest * 0.036f - actionBeatA * 0.24f;
                 m.rightArm.yRot = 0.14f;
                 m.rightArm.zRot = 0.16f + breathChest * 0.022f;
-                m.leftArm.xRot = -0.38f + breathChest * 0.036f;
+                m.leftArm.xRot = -0.38f + breathChest * 0.036f - gestureBeat * 0.28f;
                 m.leftArm.yRot = -0.14f;
                 m.leftArm.zRot = -0.16f - breathChest * 0.022f;
 
-                m.head.yRot = smoothHeadYaw * 0.82f + (lookRightPulse * 0.24f) - (lookLeftPulse * 0.18f);
-                m.head.xRot = 0.10f - breathChest * 0.020f + smoothHeadPitch;
+                m.head.yRot = (lookRightPulse * 0.24f) - (lookLeftPulse * 0.20f);
+                m.head.xRot = 0.10f - breathChest * 0.020f;
                 m.head.zRot = (lookRightPulse * -0.06f) + (lookLeftPulse * 0.05f);
                 return rightThigh != null;
             }

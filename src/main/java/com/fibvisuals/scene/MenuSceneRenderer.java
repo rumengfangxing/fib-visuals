@@ -152,18 +152,18 @@ public final class MenuSceneRenderer {
         p.phase = rnd.nextFloat() * 6.283f;
         switch (p.kind) {
             case EMBER -> {
-                p.x = def.lightX() + (rnd.nextFloat() - 0.5f) * 0.45f;
-                p.y = def.lightY() + (randomHeight ? rnd.nextFloat() * 2.5f : 0.05f);
-                p.z = def.lightZ() + (rnd.nextFloat() - 0.5f) * 0.45f;
-                p.vx = (rnd.nextFloat() - 0.5f) * 0.14f;
-                p.vy = 0.40f + rnd.nextFloat() * 0.48f;
-                p.vz = (rnd.nextFloat() - 0.5f) * 0.14f;
-                p.size = 0.016f + rnd.nextFloat() * 0.016f;
+                p.x = def.lightX() + (rnd.nextFloat() - 0.5f) * 0.26f;
+                p.y = def.lightY() + (randomHeight ? rnd.nextFloat() * 2.4f : 0.04f);
+                p.z = def.lightZ() + (rnd.nextFloat() - 0.5f) * 0.26f;
+                p.vx = (rnd.nextFloat() - 0.5f) * 0.09f;
+                p.vy = 0.42f + rnd.nextFloat() * 0.46f;
+                p.vz = (rnd.nextFloat() - 0.5f) * 0.09f;
+                p.size = 0.016f + rnd.nextFloat() * 0.015f;
             }
             case SMOKE -> {
-                p.x = def.lightX() + (rnd.nextFloat() - 0.5f) * 0.28f;
-                p.y = def.lightY() + 0.35f + (randomHeight ? rnd.nextFloat() * 2.6f : 0.0f);
-                p.z = def.lightZ() + (rnd.nextFloat() - 0.5f) * 0.28f;
+                p.x = def.lightX() + (rnd.nextFloat() - 0.5f) * 0.18f;
+                p.y = def.lightY() + 0.32f + (randomHeight ? rnd.nextFloat() * 2.5f : 0.0f);
+                p.z = def.lightZ() + (rnd.nextFloat() - 0.5f) * 0.18f;
                 p.vx = (rnd.nextFloat() - 0.5f) * 0.07f;
                 p.vy = 0.22f + rnd.nextFloat() * 0.16f;
                 p.vz = (rnd.nextFloat() - 0.5f) * 0.07f;

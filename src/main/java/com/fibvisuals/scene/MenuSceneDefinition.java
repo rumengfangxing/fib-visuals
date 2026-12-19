@@ -149,8 +149,8 @@ public final class MenuSceneDefinition {
 
     /**
      * Default Scene #1: Crimson Quarantine Perimeter (菌染封锁线)
-     * High-tension crimson fungal atmosphere, intimate close-up hero framing,
-     * single-handed tactical pistol stance (TaCZ Glock 17 direct Bedrock render, crossbow fallback).
+     * Pose #1: Two-handed tactical Weaver pistol ready stance (blended combat posture),
+     * light aligned to the left rose-quartz beacon (-1.5, 3.2, 0.5), drifting crimson spores (no misplaced embers).
      */
     public static MenuSceneDefinition defaultCrimsonPerimeter() {
         return new MenuSceneDefinition(
@@ -158,24 +158,23 @@ public final class MenuSceneDefinition {
                 "菌染封锁线",
                 null,
                 "crimson_perimeter",
-                -0.85f, 2.38f, 3.45f,
-                0.45f, 2.12f, -0.05f,
-                42.0f, 0.24f,
-                0.68f, 1.00f, 0.15f,
-                160.0f, PlayerPose.STAND_TACTICAL,
-                "tacz:modern_kinetic_gun", "{GunId:\"tacz:glock_17\",GunDisplayId:\"tacz:glock_17_display\"}", "minecraft:crossbow", false,
+                -0.88f, 2.38f, 3.45f,
+                0.48f, 2.10f, -0.05f,
+                42.0f, 0.22f,
+                0.72f, 1.00f, 0.14f,
+                156.0f, PlayerPose.STAND_TACTICAL,
+                "tacz:modern_kinetic_gun", "{GunId:\"tacz:glock_17\",GunDisplayId:\"tacz:glock_17_display\"}", "minecraft:crossbow", true,
                 "", "", "",
-                -0.85f, 2.20f, 0.75f, false,
+                -1.50f, 3.20f, 0.50f, false,
                 0xE8242C, 0x090306, 0x22080E, 4.4f, 10.6f,
-                10, 42
+                0, 44
         );
     }
 
     /**
      * Scene #2: Campfire Outpost (篝火营地)
-     * Warm amber wasteland refuge; player sits cleanly on the front edge of the spruce log
-     * at (1, 1, 0) [top y=2.0, front face z=1.0] so both bent knees sit at z > 1.15,
-     * completely clear of the log and campfire.
+     * Pose #2: Relaxed bent-knee sitting on the front edge of the spruce log, warming left hand by the fire.
+     * Light & ember/smoke emitter aligned EXACTLY to the campfire block center at (0.50, 1.35, 1.50)!
      */
     public static MenuSceneDefinition defaultCampfireOutpost() {
         return new MenuSceneDefinition(
@@ -185,21 +184,22 @@ public final class MenuSceneDefinition {
                 "campfire_outpost",
                 -1.05f, 2.58f, 3.90f,
                 0.66f, 2.12f, 0.35f,
-                42.0f, 0.26f,
+                42.0f, 0.22f,
                 1.68f, 1.48f, 0.88f,
                 156.0f, PlayerPose.SIT_ARMED_CAMPFIRE,
                 "tacz:modern_kinetic_gun", "{GunId:\"tacz:glock_17\",GunDisplayId:\"tacz:glock_17_display\"}", "minecraft:iron_sword", false,
                 "", "", "",
-                0.15f, 1.35f, 0.65f, true,
+                0.50f, 1.35f, 1.50f, true,
                 0xFF6B1A, 0x070508, 0x1A0C10, 4.8f, 11.2f,
-                26, 20
+                24, 18
         );
     }
 
     /**
      * Scene #3: Quarantine Bunker (隔离哨站)
-     * Cold soul-cyan checkpoint illumination contrasted with crimson alert lamps,
-     * foreground center cleared so the armed sentry stands in crisp 3/4 view.
+     * Pose #3: High-port / temple-index spec-ops sentry stance facing opposite 3/4 angle (yaw=202°),
+     * with left hand checking shoulder comms/radio — completely distinct silhouette from Scene #1!
+     * Light aligned directly to the left soul lantern (-1.50, 2.35, 0.50).
      */
     public static MenuSceneDefinition defaultQuarantineBunker() {
         return new MenuSceneDefinition(
@@ -207,16 +207,16 @@ public final class MenuSceneDefinition {
                 "隔离哨站",
                 null,
                 "quarantine_bunker",
-                -0.90f, 2.38f, 3.50f,
-                0.42f, 2.12f, -0.10f,
-                42.0f, 0.24f,
-                0.65f, 1.00f, 0.10f,
-                164.0f, PlayerPose.STAND_TACTICAL,
+                -0.95f, 2.36f, 3.55f,
+                0.38f, 2.12f, -0.08f,
+                42.0f, 0.22f,
+                0.52f, 1.00f, 0.08f,
+                202.0f, PlayerPose.STAND_WATCH,
                 "tacz:modern_kinetic_gun", "{GunId:\"tacz:glock_17\",GunDisplayId:\"tacz:glock_17_display\"}", "minecraft:crossbow", false,
                 "", "", "",
-                -1.10f, 2.35f, 0.55f, false,
+                -1.50f, 2.35f, 0.50f, false,
                 0x38D4E8, 0x04070C, 0x0E1822, 4.6f, 11.0f,
-                4, 24
+                0, 24
         );
     }
 
@@ -258,7 +258,7 @@ public final class MenuSceneDefinition {
         float[] cam = getVec3(o, "camera_pos", -0.80f, 2.25f, 3.15f);
         float[] look = getVec3(o, "camera_look", 0.45f, 2.02f, -0.10f);
         float fov = getFloat(o, "fov", 40.0f);
-        float parallax = getFloat(o, "parallax", 0.24f);
+        float parallax = getFloat(o, "parallax", 0.22f);
 
         float[] pPos = getVec3(o, "player_pos", 0.68f, 1.00f, 0.15f);
         float pYaw = getFloat(o, "player_yaw", 160.0f);
@@ -273,14 +273,14 @@ public final class MenuSceneDefinition {
         String offHandNbt = getStr(o, "off_hand_nbt", "");
         String offHandFallback = getStr(o, "off_hand_fallback", "");
 
-        float[] lPos = getVec3(o, "light_pos", -0.85f, 2.20f, 0.75f);
+        float[] lPos = getVec3(o, "light_pos", -1.50f, 3.20f, 0.50f);
         boolean flames = o.has("campfire_flames") && o.get("campfire_flames").getAsBoolean();
         int glowRgb = parseRgb(getStr(o, "glow_color", flames ? "#FF6B1A" : "#E8242C"), flames ? 0xFF6B1A : 0xE8242C);
         int skyTop = parseRgb(getStr(o, "sky_top", "#090306"), 0x090306);
         int skyBottom = parseRgb(getStr(o, "sky_bottom", "#22080E"), 0x22080E);
         float fogStart = getFloat(o, "fog_start", 4.6f);
         float fogEnd = getFloat(o, "fog_end", 11.0f);
-        int embers = o.has("ember_count") ? o.get("ember_count").getAsInt() : 16;
+        int embers = o.has("ember_count") ? o.get("ember_count").getAsInt() : 0;
         int spores = o.has("spore_count") ? o.get("spore_count").getAsInt() : 28;
 
         return new MenuSceneDefinition(
