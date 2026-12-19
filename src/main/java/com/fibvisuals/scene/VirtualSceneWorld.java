@@ -28,7 +28,7 @@ import net.minecraft.world.level.block.state.properties.SlabType;
 import net.minecraft.world.level.lighting.LevelLightEngine;
 import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.level.material.Fluids;
-import org.jetbrains.annotations.Nullable;
+import javax.annotation.Nullable;
 
 import java.io.InputStream;
 import java.util.Collections;
