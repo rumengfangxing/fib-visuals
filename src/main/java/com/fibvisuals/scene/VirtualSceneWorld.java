@@ -28,8 +28,8 @@ import net.minecraft.world.level.block.state.properties.SlabType;
 import net.minecraft.world.level.lighting.LevelLightEngine;
 import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.level.material.Fluids;
-import javax.annotation.Nullable;
 
+import javax.annotation.Nullable;
 import java.io.InputStream;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -38,7 +38,8 @@ import java.util.Optional;
 
 /**
  * Lightweight zero-server virtual block world for Stage 3 3D main menu scenes.
- * Supports both built-in handcrafted presets and vanilla Structure Block (.nbt) files.
+ * Supports built-in handcrafted presets (crimson_perimeter, campfire_outpost, quarantine_bunker)
+ * and vanilla Structure Block (.nbt) files.
  */
 public final class VirtualSceneWorld implements BlockAndTintGetter {
     private final Map<BlockPos, BlockState> blocks = new LinkedHashMap<>();
@@ -103,17 +104,88 @@ public final class VirtualSceneWorld implements BlockAndTintGetter {
     }
 
     /**
-     * Populates the default atmospheric night Campfire Outpost scene.
-     * Campfire at (0, 1, 0); player sits on spruce log at (1, 1, -1) facing the fire & camera.
+     * Preset #1: Crimson Quarantine Perimeter (菌染封锁线)
+     * Clear foreground sightline to the armed player at (0.68, 1.0, 0.15);
+     * low tactical barricade & warning lamps on flanks, fungal corruption encroaching behind.
+     */
+    public void buildCrimsonPerimeterPreset() {
+        blocks.clear();
+
+        // 1. Cracked asphalt/deepslate checkpoint floor with creeping crimson corruption on edges
+        for (int x = -5; x <= 5; x++) {
+            for (int z = -5; z <= 4; z++) {
+                if (Math.hypot(x, z) > 5.8) continue;
+                int hash = Math.floorMod(x * 73856093 ^ z * 19349663, 100);
+                BlockState floor;
+                if ((x <= -2 && z <= 0) || (x >= 2 && z <= -2)) {
+                    floor = hash < 60 ? Blocks.CRIMSON_NYLIUM.defaultBlockState() : Blocks.NETHERRACK.defaultBlockState();
+                } else if (hash < 45) {
+                    floor = Blocks.DEEPSLATE_TILES.defaultBlockState();
+                } else if (hash < 75) {
+                    floor = Blocks.CRACKED_DEEPSLATE_TILES.defaultBlockState();
+                } else {
+                    floor = Blocks.BLACKSTONE.defaultBlockState();
+                }
+                setBlock(x, 0, z, floor);
+            }
+        }
+
+        // 2. Left flank warning post (frames left edge without blocking center or player)
+        setBlock(-2, 1, 0, Blocks.POLISHED_BLACKSTONE_BRICKS.defaultBlockState());
+        setBlock(-2, 2, 0, Blocks.DEEPSLATE_BRICK_WALL.defaultBlockState());
+        setBlock(-2, 3, 0, Blocks.REDSTONE_TORCH.defaultBlockState());
+        setBlock(-1, 1, 1, Blocks.DEEPSLATE_BRICK_SLAB.defaultBlockState().setValue(SlabBlock.TYPE, SlabType.BOTTOM));
+
+        // 3. Right-side supply stack framing the player's flank
+        setBlock(2, 1, -1, Blocks.BARREL.defaultBlockState());
+        setBlock(3, 1, -1, Blocks.POLISHED_DEEPSLATE.defaultBlockState());
+        setBlock(2, 2, -1, Blocks.LANTERN.defaultBlockState().setValue(LanternBlock.HANGING, false));
+
+        // 4. Recessed quarantine perimeter fence & breached concrete wall (z = -2..-3)
+        for (int x = -4; x <= 4; x++) {
+            if (x == 0 || x == 1) {
+                // Breached low barricade behind player so silhouette pops cleanly
+                setBlock(x, 1, -2, Blocks.DEEPSLATE_BRICK_SLAB.defaultBlockState().setValue(SlabBlock.TYPE, SlabType.TOP));
+                setBlock(x, 1, -3, Blocks.CRACKED_DEEPSLATE_BRICKS.defaultBlockState());
+                setBlock(x, 2, -3, Blocks.IRON_BARS.defaultBlockState());
+                setBlock(x, 3, -3, Blocks.IRON_BARS.defaultBlockState());
+            } else if (Math.abs(x) == 2) {
+                setBlock(x, 1, -3, Blocks.POLISHED_DEEPSLATE.defaultBlockState());
+                setBlock(x, 2, -3, Blocks.DEEPSLATE_BRICKS.defaultBlockState());
+                setBlock(x, 3, -3, Blocks.POLISHED_DEEPSLATE.defaultBlockState());
+                if (x == -2) {
+                    setBlock(x, 4, -3, Blocks.SHROOMLIGHT.defaultBlockState());
+                }
+            } else {
+                setBlock(x, 1, -3, Blocks.DEEPSLATE_BRICKS.defaultBlockState());
+                setBlock(x, 2, -3, Blocks.IRON_BARS.defaultBlockState());
+                setBlock(x, 3, -3, Blocks.DEEPSLATE_BRICKS.defaultBlockState());
+            }
+        }
+
+        // 5. Encroaching crimson fungal infestation (organic silhouettes + crimson glow)
+        setBlock(-3, 1, -1, Blocks.NETHER_WART_BLOCK.defaultBlockState());
+        setBlock(-3, 2, -1, Blocks.CRIMSON_FUNGUS.defaultBlockState());
+        setBlock(-2, 1, -1, Blocks.CRIMSON_ROOTS.defaultBlockState());
+        setBlock(-1, 1, -2, Blocks.CRIMSON_FUNGUS.defaultBlockState());
+        setBlock(3, 1, -2, Blocks.NETHER_WART_BLOCK.defaultBlockState());
+        setBlock(3, 2, -2, Blocks.NETHER_WART_BLOCK.defaultBlockState());
+        setBlock(2, 1, -2, Blocks.CRIMSON_ROOTS.defaultBlockState());
+        setBlock(-3, 1, 1, Blocks.CRIMSON_ROOTS.defaultBlockState());
+    }
+
+    /**
+     * Preset #2: Campfire Outpost (篝火营地)
+     * Campfire at (0, 1, 0.5); player sits properly on spruce log at (1, 1, 0) / (2, 1, 0) facing fire & camera.
      */
     public void buildCampfireOutpostPreset() {
         blocks.clear();
 
         // 1. Irregular organic ground clearing (y = 0)
         for (int x = -5; x <= 5; x++) {
-            for (int z = -5; z <= 5; z++) {
+            for (int z = -5; z <= 4; z++) {
                 double dist = Math.hypot(x, z);
-                if (dist > 5.3) continue;
+                if (dist > 5.6) continue;
                 int hash = Math.floorMod(x * 73856093 ^ z * 19349663, 100);
                 BlockState ground;
                 if (dist < 1.8) {
@@ -132,23 +204,21 @@ public final class VirtualSceneWorld implements BlockAndTintGetter {
             }
         }
 
-        // 2. Central lit campfire & stone fire-ring accents
-        setBlock(0, 1, 0, Blocks.CAMPFIRE.defaultBlockState().setValue(CampfireBlock.LIT, true));
-        setBlock(-1, 1, 0, Blocks.MOSSY_COBBLESTONE_SLAB.defaultBlockState().setValue(SlabBlock.TYPE, SlabType.BOTTOM));
-        setBlock(0, 1, 1, Blocks.COBBLESTONE_SLAB.defaultBlockState().setValue(SlabBlock.TYPE, SlabType.BOTTOM));
+        // 2. Central lit campfire (unobstructed real vanilla flames) + low fire-ring stones
+        setBlock(0, 1, 1, Blocks.CAMPFIRE.defaultBlockState().setValue(CampfireBlock.LIT, true));
+        setBlock(-1, 1, 1, Blocks.MOSSY_COBBLESTONE_SLAB.defaultBlockState().setValue(SlabBlock.TYPE, SlabType.BOTTOM));
 
-        // 3. Player's sitting log bench (spruce log along X/Z near the fire)
+        // 3. Player's sitting log bench (spruce log along X at z = 0, top surface y = 2.0)
         BlockState logX = Blocks.STRIPPED_SPRUCE_LOG.defaultBlockState().setValue(RotatedPillarBlock.AXIS, Direction.Axis.X);
         BlockState spruceLogX = Blocks.SPRUCE_LOG.defaultBlockState().setValue(RotatedPillarBlock.AXIS, Direction.Axis.X);
-        setBlock(1, 1, -1, logX);
-        setBlock(2, 1, -1, spruceLogX);
+        setBlock(1, 1, 0, logX);
+        setBlock(2, 1, 0, spruceLogX);
 
-        // 4. Supply crates / camp barrels & lantern post on the right-back flank
-        setBlock(3, 1, 0, Blocks.BARREL.defaultBlockState());
+        // 4. Supply crates / camp barrels & lantern on the far right flank
         setBlock(3, 1, -1, Blocks.BARREL.defaultBlockState());
-        setBlock(3, 2, -1, Blocks.LANTERN.defaultBlockState());
+        setBlock(3, 2, -1, Blocks.LANTERN.defaultBlockState().setValue(LanternBlock.HANGING, false));
 
-        // 5. Ruined quarantine perimeter wall & spruce trees in the dark backdrop (z = -3..-4)
+        // 5. Ruined perimeter wall & dark spruce trees in backdrop (z = -3)
         setBlock(-2, 1, -3, Blocks.MOSSY_STONE_BRICKS.defaultBlockState());
         setBlock(-2, 2, -3, Blocks.CRACKED_STONE_BRICKS.defaultBlockState());
         setBlock(-1, 1, -3, Blocks.STONE_BRICKS.defaultBlockState());
@@ -158,7 +228,6 @@ public final class VirtualSceneWorld implements BlockAndTintGetter {
         setBlock(-3, 2, -2, Blocks.STONE_BRICK_WALL.defaultBlockState());
         setBlock(-3, 3, -2, Blocks.LANTERN.defaultBlockState().setValue(LanternBlock.HANGING, false));
 
-        // Dark spruce trunks framing the silhouette
         for (int y = 1; y <= 4; y++) {
             setBlock(4, y, -3, Blocks.SPRUCE_LOG.defaultBlockState());
             setBlock(-4, y, -3, Blocks.DARK_OAK_LOG.defaultBlockState());
@@ -167,24 +236,24 @@ public final class VirtualSceneWorld implements BlockAndTintGetter {
         setBlock(3, 4, -3, Blocks.SPRUCE_LEAVES.defaultBlockState());
         setBlock(-4, 4, -2, Blocks.DARK_OAK_LEAVES.defaultBlockState());
 
-        // 6. Subtle FIB fungal overgrowth accents (crimson fungus & crimson roots in outer shadows)
+        // 6. Subtle FIB fungal overgrowth accents in outer shadows
         setBlock(-2, 1, -2, Blocks.CRIMSON_FUNGUS.defaultBlockState());
         setBlock(2, 1, -3, Blocks.CRIMSON_ROOTS.defaultBlockState());
-        setBlock(-3, 1, 1, Blocks.FERN.defaultBlockState());
-        setBlock(2, 1, 2, Blocks.CRIMSON_FUNGUS.defaultBlockState());
+        setBlock(-3, 1, 0, Blocks.FERN.defaultBlockState());
         setBlock(-1, 1, -2, Blocks.FERN.defaultBlockState());
     }
 
     /**
-     * Populates the alternate Quarantine Checkpoint Bunker scene.
+     * Preset #3: Quarantine Bunker (隔离哨站)
+     * Foreground center cleared — barrel + soul lantern moved to left flank (-2, 1, 0) to side-light the sentry.
      */
     public void buildQuarantineBunkerPreset() {
         blocks.clear();
 
         // Deepslate tile & concrete floor
         for (int x = -5; x <= 5; x++) {
-            for (int z = -5; z <= 5; z++) {
-                if (Math.hypot(x, z) > 5.3) continue;
+            for (int z = -5; z <= 4; z++) {
+                if (Math.hypot(x, z) > 5.6) continue;
                 int hash = Math.floorMod(x * 31 + z * 17, 10);
                 BlockState floor = hash < 5
                         ? Blocks.DEEPSLATE_TILES.defaultBlockState()
@@ -193,22 +262,24 @@ public final class VirtualSceneWorld implements BlockAndTintGetter {
             }
         }
 
-        // Reinforced back wall with iron bars & warning lantern
+        // Reinforced back wall with iron bars & overhead lintel (z = -3)
         for (int x = -3; x <= 3; x++) {
             setBlock(x, 1, -3, Blocks.POLISHED_DEEPSLATE.defaultBlockState());
-            setBlock(x, 2, -3, (x == 0 || x == 1) ? Blocks.IRON_BARS.defaultBlockState() : Blocks.DEEPSLATE_BRICKS.defaultBlockState());
+            setBlock(x, 2, -3, (x >= -1 && x <= 1) ? Blocks.IRON_BARS.defaultBlockState() : Blocks.DEEPSLATE_BRICKS.defaultBlockState());
             setBlock(x, 3, -3, Blocks.DEEPSLATE_BRICKS.defaultBlockState());
         }
 
-        // Barricade & tactical crates
-        setBlock(-1, 1, 0, Blocks.BARREL.defaultBlockState());
-        setBlock(-2, 1, 0, Blocks.DEEPSLATE_BRICK_SLAB.defaultBlockState().setValue(SlabBlock.TYPE, SlabType.BOTTOM));
-        setBlock(-1, 2, 0, Blocks.SOUL_LANTERN.defaultBlockState());
-        setBlock(2, 1, -1, Blocks.ANVIL.defaultBlockState());
-        setBlock(3, 1, -2, Blocks.BARREL.defaultBlockState());
-        setBlock(3, 2, -2, Blocks.REDSTONE_TORCH.defaultBlockState());
+        // Side-flank barrel & soul lantern (left edge, never blocking center/player!)
+        setBlock(-2, 1, 0, Blocks.BARREL.defaultBlockState());
+        setBlock(-2, 2, 0, Blocks.SOUL_LANTERN.defaultBlockState().setValue(LanternBlock.HANGING, false));
+        setBlock(-1, 1, -1, Blocks.DEEPSLATE_BRICK_SLAB.defaultBlockState().setValue(SlabBlock.TYPE, SlabType.BOTTOM));
 
-        // Creeping fungal corruption on the left flank
+        // Right-back tactical gear & crimson warning torch
+        setBlock(2, 1, -2, Blocks.ANVIL.defaultBlockState());
+        setBlock(3, 1, -1, Blocks.BARREL.defaultBlockState());
+        setBlock(3, 2, -1, Blocks.REDSTONE_TORCH.defaultBlockState());
+
+        // Creeping fungal corruption on outer left flank
         setBlock(-3, 0, -1, Blocks.CRIMSON_NYLIUM.defaultBlockState());
         setBlock(-3, 1, -1, Blocks.CRIMSON_FUNGUS.defaultBlockState());
         setBlock(-2, 1, -2, Blocks.CRIMSON_ROOTS.defaultBlockState());
@@ -216,16 +287,16 @@ public final class VirtualSceneWorld implements BlockAndTintGetter {
     }
 
     /**
-     * Computes dynamic packed light based on 3D distance from the scene's primary fire/lamp source.
+     * Computes dynamic packed light based on 3D distance from the scene's primary light source.
      */
     public int computePackedLight(double x, double y, double z, double lightX, double lightY, double lightZ, float flicker) {
         double dx = x - lightX;
         double dy = y - lightY;
         double dz = z - lightZ;
         double dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
-        float blockLightF = (float) Math.max(1.5, 15.0 - dist * 2.35) + flicker * 1.4f;
-        int blockLight = Mth.clamp(Math.round(blockLightF), 1, 15);
-        int skyLight = 2; // moody night ambiance
+        float blockLightF = (float) Math.max(2.0, 15.0 - dist * 2.15) + flicker * 1.2f;
+        int blockLight = Mth.clamp(Math.round(blockLightF), 2, 15);
+        int skyLight = 3; // moody atmospheric night ambiance
         return LightTexture.pack(blockLight, skyLight);
     }
 
@@ -247,7 +318,7 @@ public final class VirtualSceneWorld implements BlockAndTintGetter {
 
     @Override
     public int getBrightness(LightLayer lightType, BlockPos pos) {
-        return lightType == LightLayer.BLOCK ? 12 : 2;
+        return lightType == LightLayer.BLOCK ? 12 : 3;
     }
 
     @Override
@@ -257,7 +328,7 @@ public final class VirtualSceneWorld implements BlockAndTintGetter {
 
     @Override
     public int getBlockTint(BlockPos pos, ColorResolver resolver) {
-        return 0xFF4D6B4A; // muted forest green for foliage/ferns
+        return 0xFF4D6B4A;
     }
 
     @Nullable

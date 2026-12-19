@@ -36,8 +36,8 @@ import java.util.Random;
 
 /**
  * Self-contained 3D perspective main menu scene renderer for Stage 3 (FibTitleScreen).
- * Renders a virtual block camp scene + live animated player skin + volumetric distance fog,
- * ground firelight halo, rising smoke/embers/spores, and screen-space cinematic bloom/vignette.
+ * Renders a virtual block scene + live animated armed player skin + per-scene atmospheric
+ * distance fog, soft ground glow, delicate rising smoke/embers/spores, and cinematic grading.
  */
 public final class MenuSceneRenderer {
     private static final MenuSceneRenderer INSTANCE = new MenuSceneRenderer();
@@ -58,10 +58,11 @@ public final class MenuSceneRenderer {
     private final Random rnd = new Random(0xF1B3D01L);
     private final long startNanos = System.nanoTime();
 
-    private List<MenuSceneDefinition> scenes = List.of(MenuSceneDefinition.defaultCampfireOutpost());
+    private List<MenuSceneDefinition> scenes = List.of(MenuSceneDefinition.defaultCrimsonPerimeter());
     private int activeIndex = 0;
     private boolean initialized = false;
     private boolean menuLightmapReady = false;
+    private int lastLightmapGlowRgb = -1;
     private boolean loggedFirstFrame = false;
     private boolean loggedRenderFailure = false;
     private float smoothMouseX = 0.0f;
@@ -92,7 +93,7 @@ public final class MenuSceneRenderer {
 
     public synchronized MenuSceneDefinition getActiveScene() {
         if (scenes.isEmpty()) {
-            return MenuSceneDefinition.defaultCampfireOutpost();
+            return MenuSceneDefinition.defaultCrimsonPerimeter();
         }
         return scenes.get(Math.floorMod(activeIndex, scenes.size()));
     }
@@ -104,6 +105,7 @@ public final class MenuSceneRenderer {
     public synchronized void cycleScene(Minecraft mc) {
         if (scenes.size() <= 1) return;
         activeIndex = (activeIndex + 1) % scenes.size();
+        menuLightmapReady = false;
         buildActiveScene(mc != null ? mc.getResourceManager() : null);
     }
 
@@ -111,10 +113,12 @@ public final class MenuSceneRenderer {
         MenuSceneDefinition def = getActiveScene();
         boolean loadedNbt = def.structureNbt() != null && world.loadStructureNbt(rm, def.structureNbt());
         if (!loadedNbt) {
-            if ("quarantine_bunker".equalsIgnoreCase(def.builtInPreset())) {
+            if ("campfire_outpost".equalsIgnoreCase(def.builtInPreset())) {
+                world.buildCampfireOutpostPreset();
+            } else if ("quarantine_bunker".equalsIgnoreCase(def.builtInPreset())) {
                 world.buildQuarantineBunkerPreset();
             } else {
-                world.buildCampfireOutpostPreset();
+                world.buildCrimsonPerimeterPreset();
             }
         }
         initParticles(def);
@@ -135,7 +139,7 @@ public final class MenuSceneRenderer {
             particles.add(p);
         }
         if (def.hasCampfireFlames()) {
-            for (int i = 0; i < 12; i++) {
+            for (int i = 0; i < 10; i++) {
                 SceneParticle p = new SceneParticle();
                 p.kind = ParticleKind.SMOKE;
                 respawnParticle(p, def, true);
@@ -148,38 +152,37 @@ public final class MenuSceneRenderer {
         p.phase = rnd.nextFloat() * 6.283f;
         switch (p.kind) {
             case EMBER -> {
-                p.x = def.lightX() + (rnd.nextFloat() - 0.5f) * 0.52f;
-                p.y = def.lightY() + (randomHeight ? rnd.nextFloat() * 2.8f : -0.05f);
-                p.z = def.lightZ() + (rnd.nextFloat() - 0.5f) * 0.52f;
+                p.x = def.lightX() + (rnd.nextFloat() - 0.5f) * 0.45f;
+                p.y = def.lightY() + (randomHeight ? rnd.nextFloat() * 2.5f : 0.05f);
+                p.z = def.lightZ() + (rnd.nextFloat() - 0.5f) * 0.45f;
                 p.vx = (rnd.nextFloat() - 0.5f) * 0.14f;
-                p.vy = 0.42f + rnd.nextFloat() * 0.55f;
+                p.vy = 0.40f + rnd.nextFloat() * 0.48f;
                 p.vz = (rnd.nextFloat() - 0.5f) * 0.14f;
-                p.size = 0.022f + rnd.nextFloat() * 0.022f;
+                p.size = 0.016f + rnd.nextFloat() * 0.016f;
             }
             case SMOKE -> {
-                p.x = def.lightX() + (rnd.nextFloat() - 0.5f) * 0.32f;
-                p.y = def.lightY() + 0.25f + (randomHeight ? rnd.nextFloat() * 3.0f : 0.0f);
-                p.z = def.lightZ() + (rnd.nextFloat() - 0.5f) * 0.32f;
-                p.vx = (rnd.nextFloat() - 0.5f) * 0.08f;
-                p.vy = 0.26f + rnd.nextFloat() * 0.18f;
-                p.vz = (rnd.nextFloat() - 0.5f) * 0.08f;
-                p.size = 0.18f + rnd.nextFloat() * 0.16f;
+                p.x = def.lightX() + (rnd.nextFloat() - 0.5f) * 0.28f;
+                p.y = def.lightY() + 0.35f + (randomHeight ? rnd.nextFloat() * 2.6f : 0.0f);
+                p.z = def.lightZ() + (rnd.nextFloat() - 0.5f) * 0.28f;
+                p.vx = (rnd.nextFloat() - 0.5f) * 0.07f;
+                p.vy = 0.22f + rnd.nextFloat() * 0.16f;
+                p.vz = (rnd.nextFloat() - 0.5f) * 0.07f;
+                p.size = 0.14f + rnd.nextFloat() * 0.12f;
             }
             case SPORE -> {
-                p.x = (rnd.nextFloat() - 0.5f) * 7.5f;
-                p.y = 0.6f + rnd.nextFloat() * 3.8f;
-                p.z = -3.2f + rnd.nextFloat() * 6.2f;
-                p.vx = (rnd.nextFloat() - 0.5f) * 0.10f;
-                p.vy = 0.06f + rnd.nextFloat() * 0.12f;
-                p.vz = (rnd.nextFloat() - 0.5f) * 0.08f;
-                p.size = 0.024f + rnd.nextFloat() * 0.028f;
+                p.x = (rnd.nextFloat() - 0.5f) * 7.2f;
+                p.y = 0.7f + rnd.nextFloat() * 3.6f;
+                p.z = -3.0f + rnd.nextFloat() * 5.6f;
+                p.vx = (rnd.nextFloat() - 0.5f) * 0.09f;
+                p.vy = 0.05f + rnd.nextFloat() * 0.10f;
+                p.vz = (rnd.nextFloat() - 0.5f) * 0.07f;
+                p.size = 0.018f + rnd.nextFloat() * 0.020f;
             }
         }
     }
 
     /**
-     * Renders the 3D scene + atmospheric lighting layer full-screen behind the title UI,
-     * returning false if an error occurs so callers can cleanly fall back to 2D WallpaperRenderer.
+     * Renders the 3D scene + per-scene atmospheric lighting layer full-screen behind the title UI.
      */
     public boolean render(GuiGraphics g, int width, int height, int mouseX, int mouseY) {
         Minecraft mc = Minecraft.getInstance();
@@ -203,10 +206,10 @@ public final class MenuSceneRenderer {
         g.fillGradient(0, 0, width, height, topCol, botCol);
         g.flush();
 
-        // Warm firelight flicker wave
-        float flicker = Mth.sin(timeSec * 7.3f) * 0.35f
-                + Mth.sin(timeSec * 13.7f) * 0.25f
-                + Mth.sin(timeSec * 3.1f) * 0.40f;
+        // Subtle organic fire/lamp flicker wave
+        float flicker = Mth.sin(timeSec * 6.8f) * 0.35f
+                + Mth.sin(timeSec * 12.9f) * 0.25f
+                + Mth.sin(timeSec * 2.9f) * 0.40f;
 
         // Backup fog & projection state so we never leak into other screens
         float prevFogStart = RenderSystem.getShaderFogStart();
@@ -220,10 +223,12 @@ public final class MenuSceneRenderer {
         modelView.setIdentity();
         RenderSystem.applyModelViewMatrix();
 
-        float lightScreenX = width * 0.56f;
-        float lightScreenY = height * 0.62f;
+        float lightScreenX = width * 0.52f;
+        float lightScreenY = height * 0.58f;
 
         try {
+            ensureMenuLightTexture(mc, scene.glowRgb());
+
             int fbW = Math.max(1, mc.getWindow().getWidth());
             int fbH = Math.max(1, mc.getWindow().getHeight());
             float aspect = fbW / (float) fbH;
@@ -231,16 +236,14 @@ public final class MenuSceneRenderer {
             Matrix4f proj = new Matrix4f().perspective((float) Math.toRadians(scene.fov()), aspect, 0.1f, 64.0f);
             RenderSystem.setProjectionMatrix(proj, VertexSorting.DISTANCE_TO_ORIGIN);
 
-            // Distance fog blends the outer clearing edges seamlessly into the night horizon
+            // Per-scene spherical distance fog
             float fogR = ((scene.skyBottomRgb() >> 16) & 0xFF) / 255.0f;
             float fogG = ((scene.skyBottomRgb() >> 8) & 0xFF) / 255.0f;
             float fogB = (scene.skyBottomRgb() & 0xFF) / 255.0f;
-            RenderSystem.setShaderFogStart(4.6f);
-            RenderSystem.setShaderFogEnd(10.8f);
+            RenderSystem.setShaderFogStart(scene.fogStart());
+            RenderSystem.setShaderFogEnd(scene.fogEnd());
             RenderSystem.setShaderFogColor(fogR, fogG, fogB, 1.0f);
             RenderSystem.setShaderFogShape(FogShape.SPHERE);
-
-            ensureMenuLightTexture(mc);
 
             RenderSystem.setShaderColor(1.0f, 1.0f, 1.0f, 1.0f);
             RenderSystem.clear(GL11.GL_DEPTH_BUFFER_BIT, Minecraft.ON_OSX);
@@ -249,16 +252,16 @@ public final class MenuSceneRenderer {
             RenderSystem.depthMask(true);
             RenderSystem.enableCull();
 
-            // Dramatic warm key light from fire + cool dim rim light
+            // Key light from front-left + rim light from upper-right for strong character separation
             RenderSystem.setShaderLights(
-                    new Vector3f(-0.45f, 0.65f, 0.60f).normalize(),
-                    new Vector3f(0.55f, 0.40f, -0.72f).normalize()
+                    new Vector3f(-0.42f, 0.58f, 0.68f).normalize(),
+                    new Vector3f(0.58f, 0.44f, -0.68f).normalize()
             );
 
             // Camera with subtle breathing sway + mouse parallax
-            float camX = scene.camX() + smoothMouseX * scene.parallaxStrength() + Mth.sin(timeSec * 0.42f) * 0.08f;
-            float camY = scene.camY() - smoothMouseY * (scene.parallaxStrength() * 0.45f) + Mth.cos(timeSec * 0.35f) * 0.04f;
-            float camZ = scene.camZ() + Mth.sin(timeSec * 0.28f) * 0.05f;
+            float camX = scene.camX() + smoothMouseX * scene.parallaxStrength() + Mth.sin(timeSec * 0.42f) * 0.05f;
+            float camY = scene.camY() - smoothMouseY * (scene.parallaxStrength() * 0.42f) + Mth.cos(timeSec * 0.35f) * 0.03f;
+            float camZ = scene.camZ() + Mth.sin(timeSec * 0.28f) * 0.04f;
 
             Matrix4f viewMat = new Matrix4f().lookAt(
                     camX, camY, camZ,
@@ -284,7 +287,7 @@ public final class MenuSceneRenderer {
             MultiBufferSource.BufferSource bufferSource = mc.renderBuffers().bufferSource();
             BlockRenderDispatcher blockRenderer = mc.getBlockRenderer();
 
-            // Render all blocks in VirtualSceneWorld with distance-based firelight
+            // Render all blocks in VirtualSceneWorld with distance-based light
             for (Map.Entry<BlockPos, BlockState> entry : world.getBlocks().entrySet()) {
                 BlockPos bp = entry.getKey();
                 BlockState state = entry.getValue();
@@ -298,17 +301,21 @@ public final class MenuSceneRenderer {
                 pose.popPose();
             }
 
-            // Render live player skin with idle pose & mouse gaze
-            int playerLight = world.computePackedLight(
-                    scene.playerX(), scene.playerY() + 0.9, scene.playerZ(),
+            // Render live armed player skin with dedicated hero fill light so face/gear stay crisp
+            int rawPlayerLight = world.computePackedLight(
+                    scene.playerX(), scene.playerY() + 1.1, scene.playerZ(),
                     scene.lightX(), scene.lightY(), scene.lightZ(), flicker
             );
+            int pBlock = Math.max(11, LightTexture.block(rawPlayerLight));
+            int pSky = Math.max(5, LightTexture.sky(rawPlayerLight));
+            int playerLight = LightTexture.pack(pBlock, pSky);
             playerRenderer.render(mc, pose, bufferSource, scene, timeSec, smoothMouseX, smoothMouseY, playerLight);
 
             bufferSource.endBatch();
 
-            // Render 3D ground firelight halo + glowing flame core + rising smoke, embers & spores
+            // Render soft ground glow + rising smoke, embers & spores (NO fake solid flame cubes!)
             updateAndRenderVolumetrics(pose, scene, timeSec, dt, flicker);
+
             if (!loggedFirstFrame) {
                 loggedFirstFrame = true;
                 FibVisuals.LOGGER.info("3D menu scene rendered successfully: '{}' ({} blocks, lightmapReady={})",
@@ -331,7 +338,7 @@ public final class MenuSceneRenderer {
             RenderSystem.restoreProjectionMatrix();
         }
 
-        // 3. Screen-Space Cinematic Lighting & Atmosphere Layer (bloom halo, vignette, warm rim haze)
+        // 3. Screen-Space Cinematic Lighting & Atmosphere Layer (soft bloom, vignette, left menu scrim)
         renderAtmosphericGrading(g, width, height, lightScreenX, lightScreenY, scene, flicker);
         return true;
     }
@@ -348,27 +355,21 @@ public final class MenuSceneRenderer {
         BufferBuilder bb = tess.getBuilder();
         bb.begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.POSITION_COLOR);
 
+        float gr = ((scene.glowRgb() >> 16) & 0xFF) / 255.0f;
+        float gg = ((scene.glowRgb() >> 8) & 0xFF) / 255.0f;
+        float gb = (scene.glowRgb() & 0xFF) / 255.0f;
+
         if (scene.hasCampfireFlames()) {
-            float fx = scene.lightX();
-            float fy = scene.lightY() + 0.05f + flicker * 0.03f;
-            float fz = scene.lightZ();
-
-            // Warm radial firelight pool on the ground around the campfire
-            float poolRadius = 2.65f + flicker * 0.22f;
-            emitGroundGlowDisc(bb, mat, fx, 1.035f, fz, poolRadius, 1.0f, 0.42f, 0.10f, 0.24f + flicker * 0.04f);
-            emitGroundGlowDisc(bb, mat, fx, 1.040f, fz, poolRadius * 0.45f, 1.0f, 0.68f, 0.22f, 0.28f + flicker * 0.04f);
-
-            // Soft glowing flame core above logs
-            float rOuter = 0.44f + flicker * 0.05f;
-            emitCrossQuad(bb, mat, fx, fy, fz, rOuter, 1.0f, 0.36f, 0.08f, 0.34f);
-            emitCrossQuad(bb, mat, fx, fy - 0.04f, fz, rOuter * 0.52f, 1.0f, 0.78f, 0.28f, 0.52f);
+            // Soft radial firelight pool on the ground only — real vanilla campfire flames stay crisp & unobstructed
+            float poolRadius = 2.75f + flicker * 0.18f;
+            emitGroundGlowDisc(bb, mat, scene.lightX(), 1.028f, scene.lightZ(), poolRadius, gr, gg, gb, 0.18f + flicker * 0.03f);
         } else {
-            // Subtle cool/crimson checkpoint lamp glow
-            emitGroundGlowDisc(bb, mat, scene.lightX(), 1.035f, scene.lightZ(), 2.2f, 0.35f, 0.72f, 0.85f, 0.14f);
+            // Subtle per-scene ambient light pool on the floor (crimson perimeter / soul-cyan bunker)
+            emitGroundGlowDisc(bb, mat, scene.lightX(), 1.028f, scene.lightZ(), 2.4f, gr, gg, gb, 0.12f);
         }
 
         for (SceneParticle p : particles) {
-            float swayMul = p.kind == ParticleKind.EMBER ? 0.16f : (p.kind == ParticleKind.SMOKE ? 0.10f : 0.09f);
+            float swayMul = p.kind == ParticleKind.EMBER ? 0.15f : (p.kind == ParticleKind.SMOKE ? 0.09f : 0.08f);
             p.x += (p.vx + Mth.sin(timeSec * 1.4f + p.phase) * swayMul) * dt;
             p.y += p.vy * dt;
             p.z += (p.vz + Mth.cos(timeSec * 1.2f + p.phase) * swayMul) * dt;
@@ -376,32 +377,36 @@ public final class MenuSceneRenderer {
             switch (p.kind) {
                 case EMBER -> {
                     float heightRel = p.y - scene.lightY();
+                    if (heightRel > 2.9f) {
+                        respawnParticle(p, scene, false);
+                        continue;
+                    }
+                    float fade = Mth.clamp(1.0f - heightRel / 2.9f, 0.0f, 1.0f);
+                    float pulse = 0.75f + 0.25f * Mth.sin(timeSec * 9.0f + p.phase);
+                    emitCrossQuad(bb, mat, p.x, p.y, p.z, p.size,
+                            Mth.clamp(gr + 0.15f, 0f, 1f),
+                            Mth.clamp(gg * pulse + 0.15f, 0f, 1f),
+                            Mth.clamp(gb * 0.6f, 0f, 1f),
+                            fade * 0.82f);
+                }
+                case SMOKE -> {
+                    float heightRel = p.y - scene.lightY();
                     if (heightRel > 3.2f) {
                         respawnParticle(p, scene, false);
                         continue;
                     }
-                    float fade = Mth.clamp(1.0f - heightRel / 3.2f, 0.0f, 1.0f);
-                    float pulse = 0.75f + 0.25f * Mth.sin(timeSec * 9.0f + p.phase);
-                    emitCrossQuad(bb, mat, p.x, p.y, p.z, p.size, 1.0f, 0.45f * pulse + 0.2f, 0.10f, fade * 0.90f);
-                }
-                case SMOKE -> {
-                    float heightRel = p.y - scene.lightY();
-                    if (heightRel > 3.5f) {
-                        respawnParticle(p, scene, false);
-                        continue;
-                    }
-                    float t = Mth.clamp(heightRel / 3.5f, 0.0f, 1.0f);
-                    float fade = Mth.sin(t * Mth.PI) * 0.13f;
-                    float growSize = p.size * (0.85f + t * 1.15f);
-                    emitCrossQuad(bb, mat, p.x, p.y, p.z, growSize, 0.22f, 0.16f, 0.15f, fade);
+                    float t = Mth.clamp(heightRel / 3.2f, 0.0f, 1.0f);
+                    float fade = Mth.sin(t * Mth.PI) * 0.09f;
+                    float growSize = p.size * (0.85f + t * 1.05f);
+                    emitCrossQuad(bb, mat, p.x, p.y, p.z, growSize, 0.24f, 0.18f, 0.17f, fade);
                 }
                 case SPORE -> {
-                    if (p.y > 4.6f) {
+                    if (p.y > 4.4f) {
                         respawnParticle(p, scene, false);
-                        p.y = 0.55f;
+                        p.y = 0.60f;
                     }
-                    float alpha = 0.30f + 0.22f * Mth.sin(timeSec * 1.8f + p.phase);
-                    emitCrossQuad(bb, mat, p.x, p.y, p.z, p.size, 0.92f, 0.14f, 0.18f, alpha);
+                    float alpha = 0.28f + 0.20f * Mth.sin(timeSec * 1.8f + p.phase);
+                    emitCrossQuad(bb, mat, p.x, p.y, p.z, p.size, 0.94f, 0.16f, 0.20f, alpha);
                 }
             }
         }
@@ -413,8 +418,8 @@ public final class MenuSceneRenderer {
     }
 
     /**
-     * Screen-space atmospheric lighting pass: soft radial bloom around the fire/lamp,
-     * cinematic dark vignette, and subtle crimson-charcoal horizon haze.
+     * Screen-space atmospheric lighting pass: soft radial bloom around the light source,
+     * cinematic dark vignette, and smooth left-side menu scrim.
      */
     private void renderAtmosphericGrading(
             GuiGraphics g,
@@ -434,12 +439,12 @@ public final class MenuSceneRenderer {
         Tesselator tess = Tesselator.getInstance();
         BufferBuilder bb = tess.getBuilder();
 
-        // 1. Soft radial bloom halo projected around the 3D light source
-        float bloomR = Math.min(width, height) * (scene.hasCampfireFlames() ? (0.44f + flicker * 0.03f) : 0.34f);
-        float br = scene.hasCampfireFlames() ? 1.0f : 0.25f;
-        float bg = scene.hasCampfireFlames() ? 0.42f : 0.68f;
-        float bbl = scene.hasCampfireFlames() ? 0.10f : 0.85f;
-        float ba = scene.hasCampfireFlames() ? (0.17f + flicker * 0.025f) : 0.11f;
+        // 1. Soft radial bloom halo projected around the 3D light source (tinted by scene glow color)
+        float bloomR = Math.min(width, height) * (scene.hasCampfireFlames() ? (0.36f + flicker * 0.025f) : 0.32f);
+        float br = ((scene.glowRgb() >> 16) & 0xFF) / 255.0f;
+        float bg = ((scene.glowRgb() >> 8) & 0xFF) / 255.0f;
+        float bbl = (scene.glowRgb() & 0xFF) / 255.0f;
+        float ba = scene.hasCampfireFlames() ? (0.13f + flicker * 0.02f) : 0.10f;
 
         bb.begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.POSITION_COLOR);
         int segs = 28;
@@ -459,35 +464,31 @@ public final class MenuSceneRenderer {
 
         // 2. Cinematic 4-edge vignette + left-side readable menu shadow
         RenderSystem.disableBlend();
-        g.fillGradient(0, 0, width, (int) (height * 0.22f), 0xB0050306, 0x00050306);
-        g.fillGradient(0, (int) (height * 0.72f), width, height, 0x00070406, 0xCC070406);
+        g.fillGradient(0, 0, width, (int) (height * 0.20f), 0xA8050306, 0x00050306);
+        g.fillGradient(0, (int) (height * 0.74f), width, height, 0x00070406, 0xC8070406);
 
-        // Smooth horizontal left-to-right shadow fade so left menu stays crisp without a hard box edge
         RenderSystem.enableBlend();
         RenderSystem.defaultBlendFunc();
         RenderSystem.setShader(GameRenderer::getPositionColorShader);
-        float leftFadeEnd = Math.max(220.0f, width * 0.44f);
-        float rightFadeStart = width * 0.78f;
+        float leftFadeEnd = Math.max(200.0f, width * 0.42f);
+        float rightFadeStart = width * 0.80f;
 
         bb.begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.POSITION_COLOR);
         // Left menu scrim gradient
-        bb.vertex(mat, 0, height, 0).color(0.03f, 0.02f, 0.03f, 0.74f).endVertex();
+        bb.vertex(mat, 0, height, 0).color(0.03f, 0.02f, 0.03f, 0.72f).endVertex();
         bb.vertex(mat, leftFadeEnd, height, 0).color(0.03f, 0.02f, 0.03f, 0.0f).endVertex();
         bb.vertex(mat, leftFadeEnd, 0, 0).color(0.03f, 0.02f, 0.03f, 0.0f).endVertex();
-        bb.vertex(mat, 0, 0, 0).color(0.03f, 0.02f, 0.03f, 0.74f).endVertex();
+        bb.vertex(mat, 0, 0, 0).color(0.03f, 0.02f, 0.03f, 0.72f).endVertex();
 
         // Right edge soft vignette
         bb.vertex(mat, rightFadeStart, height, 0).color(0.03f, 0.02f, 0.03f, 0.0f).endVertex();
-        bb.vertex(mat, width, height, 0).color(0.03f, 0.02f, 0.03f, 0.55f).endVertex();
-        bb.vertex(mat, width, 0, 0).color(0.03f, 0.02f, 0.03f, 0.55f).endVertex();
+        bb.vertex(mat, width, height, 0).color(0.03f, 0.02f, 0.03f, 0.50f).endVertex();
+        bb.vertex(mat, width, 0, 0).color(0.03f, 0.02f, 0.03f, 0.50f).endVertex();
         bb.vertex(mat, rightFadeStart, 0, 0).color(0.03f, 0.02f, 0.03f, 0.0f).endVertex();
         tess.end();
         RenderSystem.disableBlend();
     }
 
-    /**
-     * Emits an octagonal soft-edged warm light disc lying horizontally on the ground.
-     */
     private static void emitGroundGlowDisc(BufferBuilder bb, Matrix4f mat, float cx, float y, float cz, float radius, float r, float g, float b, float centerAlpha) {
         int segs = 16;
         for (int i = 0; i < segs; i++) {
@@ -497,7 +498,6 @@ public final class MenuSceneRenderer {
             float z0 = cz + (float) Math.sin(a0) * radius;
             float x1 = cx + (float) Math.cos(a1) * radius;
             float z1 = cz + (float) Math.sin(a1) * radius;
-            // Degenerate quad (triangle fan slice) compatible with QUADS batch
             bb.vertex(mat, cx, y, cz).color(r, g, b, centerAlpha).endVertex();
             bb.vertex(mat, cx, y, cz).color(r, g, b, centerAlpha).endVertex();
             bb.vertex(mat, x1, y, z1).color(r, g, b, 0.0f).endVertex();
@@ -505,9 +505,6 @@ public final class MenuSceneRenderer {
         }
     }
 
-    /**
-     * Emits two crossed quads centered at (x, y, z) so particles look volumetric from any camera angle.
-     */
     private static void emitCrossQuad(BufferBuilder bb, Matrix4f mat, float x, float y, float z, float s, float r, float g, float b, float a) {
         bb.vertex(mat, x - s, y - s, z).color(r, g, b, a).endVertex();
         bb.vertex(mat, x + s, y - s, z).color(r, g, b, a).endVertex();
@@ -521,36 +518,42 @@ public final class MenuSceneRenderer {
     }
 
     /**
-     * Populates vanilla LightTexture when mc.level == null (TitleScreen) so block & player shaders
-     * do not sample an uninitialized all-black 16x16 lightmap texture on GL_TEXTURE2.
+     * Populates vanilla LightTexture when mc.level == null (TitleScreen) tinted to the active scene's
+     * mood (amber firelight, crimson perimeter alert, or soul-cyan bunker), preventing black lightmaps.
      */
-    private void ensureMenuLightTexture(Minecraft mc) {
+    private void ensureMenuLightTexture(Minecraft mc, int glowRgb) {
         if (mc.level != null) {
             menuLightmapReady = false;
             return;
         }
-        if (menuLightmapReady) return;
+        if (menuLightmapReady && lastLightmapGlowRgb == glowRgb) return;
         try {
             LightTexture lt = mc.gameRenderer.lightTexture();
             if (lt instanceof LightTextureAccessor acc) {
                 NativeImage pixels = acc.fibvisuals$getLightPixels();
                 DynamicTexture dynTex = acc.fibvisuals$getLightTexture();
                 if (pixels != null && dynTex != null) {
+                    float tintR = 0.65f + 0.35f * (((glowRgb >> 16) & 0xFF) / 255.0f);
+                    float tintG = 0.58f + 0.42f * (((glowRgb >> 8) & 0xFF) / 255.0f);
+                    float tintB = 0.52f + 0.48f * ((glowRgb & 0xFF) / 255.0f);
+
                     for (int sky = 0; sky < 16; sky++) {
                         float s = sky / 15.0f;
-                        float skyR = 0.08f + s * 0.42f;
-                        float skyG = 0.09f + s * 0.45f;
-                        float skyB = 0.14f + s * 0.54f;
+                        float skyR = 0.11f + s * 0.45f;
+                        float skyG = 0.12f + s * 0.48f;
+                        float skyB = 0.16f + s * 0.56f;
                         for (int block = 0; block < 16; block++) {
                             float b = block / 15.0f;
-                            float bCurve = b * b * 0.55f + b * 0.45f;
-                            float blkR = bCurve * 1.00f;
-                            float blkG = bCurve * (0.64f + 0.30f * b);
-                            float blkB = bCurve * (0.34f + 0.42f * b);
+                            float bCurve = b * b * 0.50f + b * 0.50f;
+                            // Blend scene tint at mid light toward crisp white at max light so textures stay true
+                            float wMix = b * b * 0.45f;
+                            float blkR = bCurve * Mth.lerp(wMix, tintR, 1.0f);
+                            float blkG = bCurve * Mth.lerp(wMix, tintG, 0.96f);
+                            float blkB = bCurve * Mth.lerp(wMix, tintB, 0.92f);
 
-                            float r = Mth.clamp(Math.max(skyR, blkR) + 0.10f * Math.min(skyR, blkR), 0.10f, 1.0f);
-                            float g = Mth.clamp(Math.max(skyG, blkG) + 0.10f * Math.min(skyG, blkG), 0.09f, 1.0f);
-                            float bl = Mth.clamp(Math.max(skyB, blkB) + 0.10f * Math.min(skyB, blkB), 0.12f, 1.0f);
+                            float r = Mth.clamp(Math.max(skyR, blkR) + 0.10f * Math.min(skyR, blkR), 0.12f, 1.0f);
+                            float g = Mth.clamp(Math.max(skyG, blkG) + 0.10f * Math.min(skyG, blkG), 0.11f, 1.0f);
+                            float bl = Mth.clamp(Math.max(skyB, blkB) + 0.10f * Math.min(skyB, blkB), 0.14f, 1.0f);
 
                             int ri = Math.round(r * 255.0f);
                             int gi = Math.round(g * 255.0f);
@@ -561,6 +564,7 @@ public final class MenuSceneRenderer {
                     }
                     dynTex.upload();
                     menuLightmapReady = true;
+                    lastLightmapGlowRgb = glowRgb;
                 }
             }
         } catch (Throwable t) {

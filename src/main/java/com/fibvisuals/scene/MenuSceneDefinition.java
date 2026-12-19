@@ -7,8 +7,8 @@ import com.google.gson.JsonParser;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.packs.resources.Resource;
 import net.minecraft.server.packs.resources.ResourceManager;
-import javax.annotation.Nullable;
 
+import javax.annotation.Nullable;
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
@@ -20,11 +20,12 @@ import java.util.Map;
 /**
  * Data-driven 3D main menu scene definition + registry.
  * Automatically discovers custom scenes from assets/<namespace>/fib_visuals/scenes/*.json
- * so future DLCs or resource packs can drop in Structure Block .nbt scenes with zero code.
+ * so future DLCs or resource packs can drop in Structure Block .nbt scenes & held items with zero code.
  */
 public final class MenuSceneDefinition {
     public enum PlayerPose {
-        SIT_CAMPFIRE,
+        STAND_TACTICAL,
+        SIT_ARMED_CAMPFIRE,
         STAND_WATCH,
         SIT_REST
     }
@@ -44,10 +45,22 @@ public final class MenuSceneDefinition {
     private final float playerYaw;
     private final PlayerPose playerPose;
 
+    private final String mainHandItem;
+    private final String mainHandNbt;
+    private final String mainHandFallback;
+    private final boolean twoHanded;
+
+    private final String offHandItem;
+    private final String offHandNbt;
+    private final String offHandFallback;
+
     private final float lightX, lightY, lightZ;
     private final boolean hasCampfireFlames;
+    private final int glowRgb;
     private final int skyTopRgb;
     private final int skyBottomRgb;
+    private final float fogStart;
+    private final float fogEnd;
     private final int emberCount;
     private final int sporeCount;
 
@@ -55,8 +68,11 @@ public final class MenuSceneDefinition {
             String id, String displayName, @Nullable ResourceLocation structureNbt, String builtInPreset,
             float camX, float camY, float camZ, float lookX, float lookY, float lookZ, float fov, float parallaxStrength,
             float playerX, float playerY, float playerZ, float playerYaw, PlayerPose playerPose,
+            String mainHandItem, String mainHandNbt, String mainHandFallback, boolean twoHanded,
+            String offHandItem, String offHandNbt, String offHandFallback,
             float lightX, float lightY, float lightZ, boolean hasCampfireFlames,
-            int skyTopRgb, int skyBottomRgb, int emberCount, int sporeCount
+            int glowRgb, int skyTopRgb, int skyBottomRgb, float fogStart, float fogEnd,
+            int emberCount, int sporeCount
     ) {
         this.id = id;
         this.displayName = displayName;
@@ -75,12 +91,22 @@ public final class MenuSceneDefinition {
         this.playerZ = playerZ;
         this.playerYaw = playerYaw;
         this.playerPose = playerPose;
+        this.mainHandItem = mainHandItem;
+        this.mainHandNbt = mainHandNbt;
+        this.mainHandFallback = mainHandFallback;
+        this.twoHanded = twoHanded;
+        this.offHandItem = offHandItem;
+        this.offHandNbt = offHandNbt;
+        this.offHandFallback = offHandFallback;
         this.lightX = lightX;
         this.lightY = lightY;
         this.lightZ = lightZ;
         this.hasCampfireFlames = hasCampfireFlames;
+        this.glowRgb = glowRgb;
         this.skyTopRgb = skyTopRgb;
         this.skyBottomRgb = skyBottomRgb;
+        this.fogStart = fogStart;
+        this.fogEnd = fogEnd;
         this.emberCount = emberCount;
         this.sporeCount = sporeCount;
     }
@@ -102,53 +128,100 @@ public final class MenuSceneDefinition {
     public float playerZ() { return playerZ; }
     public float playerYaw() { return playerYaw; }
     public PlayerPose playerPose() { return playerPose; }
+    public String mainHandItem() { return mainHandItem; }
+    public String mainHandNbt() { return mainHandNbt; }
+    public String mainHandFallback() { return mainHandFallback; }
+    public boolean twoHanded() { return twoHanded; }
+    public String offHandItem() { return offHandItem; }
+    public String offHandNbt() { return offHandNbt; }
+    public String offHandFallback() { return offHandFallback; }
     public float lightX() { return lightX; }
     public float lightY() { return lightY; }
     public float lightZ() { return lightZ; }
     public boolean hasCampfireFlames() { return hasCampfireFlames; }
+    public int glowRgb() { return glowRgb; }
     public int skyTopRgb() { return skyTopRgb; }
     public int skyBottomRgb() { return skyBottomRgb; }
+    public float fogStart() { return fogStart; }
+    public float fogEnd() { return fogEnd; }
     public int emberCount() { return emberCount; }
     public int sporeCount() { return sporeCount; }
 
+    /**
+     * Default Scene #1: Crimson Quarantine Perimeter (菌染封锁线)
+     * High-tension crimson fungal atmosphere, intimate close-up hero framing,
+     * two-handed tactical rifle stance (TaCZ M4A1 with crossbow fallback).
+     */
+    public static MenuSceneDefinition defaultCrimsonPerimeter() {
+        return new MenuSceneDefinition(
+                "crimson_perimeter",
+                "菌染封锁线",
+                null,
+                "crimson_perimeter",
+                -0.80f, 2.25f, 3.15f,
+                0.45f, 2.02f, -0.10f,
+                40.0f, 0.24f,
+                0.68f, 1.00f, 0.15f,
+                160.0f, PlayerPose.STAND_TACTICAL,
+                "tacz:modern_kinetic_gun", "{GunId:\"tacz:glock_17\"}", "minecraft:crossbow", false,
+                "", "", "",
+                -0.85f, 2.20f, 0.75f, false,
+                0xE8242C, 0x090306, 0x22080E, 4.4f, 10.6f,
+                10, 42
+        );
+    }
+
+    /**
+     * Scene #2: Campfire Outpost (篝火营地)
+     * Warm amber wasteland refuge, close-up seated armed vigilance on spruce log
+     * beside real vanilla campfire flames (no fake cube glow).
+     */
     public static MenuSceneDefinition defaultCampfireOutpost() {
-        // Camera offset slightly left so the campfire + sitting player frame cleanly on right-center,
-        // leaving breathing room on the left for the tactical menu buttons.
         return new MenuSceneDefinition(
                 "campfire_outpost",
                 "篝火营地",
                 null,
                 "campfire_outpost",
-                -1.35f, 2.55f, 4.35f,
-                0.25f, 1.55f, -0.45f,
-                42.0f, 0.32f,
-                1.45f, 1.50f, -0.52f,
-                -32.0f, PlayerPose.SIT_CAMPFIRE,
-                0.5f, 1.35f, 0.5f, true,
-                0x070508, 0x1A0C10,
-                28, 22
+                -0.95f, 2.42f, 3.35f,
+                0.55f, 1.92f, -0.15f,
+                41.0f, 0.26f,
+                1.28f, 1.30f, -0.22f,
+                152.0f, PlayerPose.SIT_ARMED_CAMPFIRE,
+                "tacz:modern_kinetic_gun", "{GunId:\"tacz:glock_17\"}", "minecraft:iron_sword", false,
+                "", "", "",
+                0.15f, 1.35f, 0.65f, true,
+                0xFF6B1A, 0x070508, 0x1A0C10, 4.8f, 11.2f,
+                26, 20
         );
     }
 
+    /**
+     * Scene #3: Quarantine Bunker (隔离哨站)
+     * Cold soul-cyan checkpoint illumination contrasted with crimson alert lamps,
+     * foreground center cleared so the armed sentry stands in crisp 3/4 view.
+     */
     public static MenuSceneDefinition defaultQuarantineBunker() {
         return new MenuSceneDefinition(
                 "quarantine_bunker",
                 "隔离哨站",
                 null,
                 "quarantine_bunker",
-                -1.25f, 2.35f, 4.10f,
-                0.35f, 1.85f, -0.60f,
-                44.0f, 0.28f,
-                0.85f, 1.00f, -0.75f,
-                -18.0f, PlayerPose.STAND_WATCH,
-                -0.5f, 2.45f, 0.5f, false,
-                0x05060A, 0x160A0E,
-                8, 34
+                -0.85f, 2.28f, 3.25f,
+                0.42f, 2.00f, -0.15f,
+                40.0f, 0.24f,
+                0.65f, 1.00f, 0.10f,
+                164.0f, PlayerPose.STAND_TACTICAL,
+                "tacz:modern_kinetic_gun", "{GunId:\"tacz:glock_17\"}", "minecraft:crossbow", false,
+                "", "", "",
+                -1.10f, 2.35f, 0.55f, false,
+                0x38D4E8, 0x04070C, 0x0E1822, 4.6f, 11.0f,
+                4, 24
         );
     }
 
     public static List<MenuSceneDefinition> loadAll(ResourceManager rm) {
         List<MenuSceneDefinition> list = new ArrayList<>();
+        list.add(defaultCrimsonPerimeter());
         list.add(defaultCampfireOutpost());
         list.add(defaultQuarantineBunker());
 
@@ -179,38 +252,57 @@ public final class MenuSceneDefinition {
         String displayName = getStr(o, "display_name", id);
         String nbtStr = getStr(o, "structure", "");
         ResourceLocation nbtLoc = nbtStr.isEmpty() ? null : ResourceLocation.tryParse(nbtStr);
-        String preset = getStr(o, "preset", "campfire_outpost");
+        String preset = getStr(o, "preset", "crimson_perimeter");
 
-        float[] cam = getVec3(o, "camera_pos", -1.35f, 2.55f, 4.35f);
-        float[] look = getVec3(o, "camera_look", 0.25f, 1.55f, -0.45f);
-        float fov = getFloat(o, "fov", 42.0f);
-        float parallax = getFloat(o, "parallax", 0.30f);
+        float[] cam = getVec3(o, "camera_pos", -0.80f, 2.25f, 3.15f);
+        float[] look = getVec3(o, "camera_look", 0.45f, 2.02f, -0.10f);
+        float fov = getFloat(o, "fov", 40.0f);
+        float parallax = getFloat(o, "parallax", 0.24f);
 
-        float[] pPos = getVec3(o, "player_pos", 1.45f, 1.50f, -0.52f);
-        float pYaw = getFloat(o, "player_yaw", -32.0f);
-        PlayerPose pose = parsePose(getStr(o, "player_pose", "SIT_CAMPFIRE"));
+        float[] pPos = getVec3(o, "player_pos", 0.68f, 1.00f, 0.15f);
+        float pYaw = getFloat(o, "player_yaw", 160.0f);
+        PlayerPose pose = parsePose(getStr(o, "player_pose", "STAND_TACTICAL"));
 
-        float[] lPos = getVec3(o, "light_pos", 0.5f, 1.35f, 0.5f);
+        String mainHand = getStr(o, "main_hand", "");
+        String mainHandNbt = getStr(o, "main_hand_nbt", "");
+        String mainHandFallback = getStr(o, "main_hand_fallback", "minecraft:iron_sword");
+        boolean twoHanded = o.has("two_handed") && o.get("two_handed").getAsBoolean();
+
+        String offHand = getStr(o, "off_hand", "");
+        String offHandNbt = getStr(o, "off_hand_nbt", "");
+        String offHandFallback = getStr(o, "off_hand_fallback", "");
+
+        float[] lPos = getVec3(o, "light_pos", -0.85f, 2.20f, 0.75f);
         boolean flames = o.has("campfire_flames") && o.get("campfire_flames").getAsBoolean();
-        int skyTop = parseRgb(getStr(o, "sky_top", "#070508"), 0x070508);
-        int skyBottom = parseRgb(getStr(o, "sky_bottom", "#1A0C10"), 0x1A0C10);
-        int embers = o.has("ember_count") ? o.get("ember_count").getAsInt() : 20;
-        int spores = o.has("spore_count") ? o.get("spore_count").getAsInt() : 24;
+        int glowRgb = parseRgb(getStr(o, "glow_color", flames ? "#FF6B1A" : "#E8242C"), flames ? 0xFF6B1A : 0xE8242C);
+        int skyTop = parseRgb(getStr(o, "sky_top", "#090306"), 0x090306);
+        int skyBottom = parseRgb(getStr(o, "sky_bottom", "#22080E"), 0x22080E);
+        float fogStart = getFloat(o, "fog_start", 4.6f);
+        float fogEnd = getFloat(o, "fog_end", 11.0f);
+        int embers = o.has("ember_count") ? o.get("ember_count").getAsInt() : 16;
+        int spores = o.has("spore_count") ? o.get("spore_count").getAsInt() : 28;
 
         return new MenuSceneDefinition(
                 id, displayName, nbtLoc, preset,
                 cam[0], cam[1], cam[2], look[0], look[1], look[2], fov, parallax,
                 pPos[0], pPos[1], pPos[2], pYaw, pose,
+                mainHand, mainHandNbt, mainHandFallback, twoHanded,
+                offHand, offHandNbt, offHandFallback,
                 lPos[0], lPos[1], lPos[2], flames,
-                skyTop, skyBottom, embers, spores
+                glowRgb, skyTop, skyBottom, fogStart, fogEnd,
+                embers, spores
         );
     }
 
     private static PlayerPose parsePose(String s) {
+        String key = s.trim().toUpperCase();
+        if ("SIT_CAMPFIRE".equals(key)) {
+            return PlayerPose.SIT_ARMED_CAMPFIRE;
+        }
         try {
-            return PlayerPose.valueOf(s.trim().toUpperCase());
+            return PlayerPose.valueOf(key);
         } catch (Exception ignored) {
-            return PlayerPose.SIT_CAMPFIRE;
+            return PlayerPose.STAND_TACTICAL;
         }
     }
 

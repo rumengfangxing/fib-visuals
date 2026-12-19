@@ -1,5 +1,6 @@
 package com.fibvisuals.scene;
 
+import com.fibvisuals.FibVisuals;
 import com.mojang.authlib.GameProfile;
 import com.mojang.authlib.minecraft.MinecraftProfileTexture;
 import com.mojang.blaze3d.vertex.PoseStack;
@@ -13,15 +14,29 @@ import net.minecraft.client.renderer.MultiBufferSource;
 import net.minecraft.client.renderer.RenderType;
 import net.minecraft.client.renderer.texture.OverlayTexture;
 import net.minecraft.client.resources.DefaultPlayerSkin;
-import net.minecraft.resources.ResourceLocation;
 import net.minecraft.core.UUIDUtil;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.TagParser;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.util.Mth;
+import net.minecraft.world.entity.HumanoidArm;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.item.ItemDisplayContext;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
 
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 
 /**
- * Renders the local player's live skin (auto-detecting wide/slim arms + all outer layers)
- * with procedural idle poses & subtle mouse-tracking gaze — with zero ClientLevel or Entity dependencies.
+ * Renders the local player's live skin at authentic vanilla 0.9375 player proportions
+ * with armed vigilance poses, multi-stage procedural idle animations, mouse-tracking gaze,
+ * and right/left held item rendering (including TaCZ guns with SNBT + safe fallback).
  */
 public final class MenuPlayerRenderer {
     private boolean skinRequested = false;
@@ -30,6 +45,9 @@ public final class MenuPlayerRenderer {
 
     private PlayerModel<AbstractClientPlayer> wideModel;
     private PlayerModel<AbstractClientPlayer> slimPlayerModel;
+
+    private final Map<String, ItemStack> itemCache = new HashMap<>();
+    private final Set<String> failedCustomItems = new HashSet<>();
 
     private float smoothHeadYaw = 0.0f;
     private float smoothHeadPitch = 0.0f;
@@ -67,6 +85,8 @@ public final class MenuPlayerRenderer {
     public void invalidateModels() {
         wideModel = null;
         slimPlayerModel = null;
+        itemCache.clear();
+        failedCustomItems.clear();
     }
 
     public void render(
@@ -84,123 +104,258 @@ public final class MenuPlayerRenderer {
         if (model == null || skinLocation == null) return;
 
         resetModelParts(model);
-        applyPoseAndAnimation(model, scene.playerPose(), timeSec, normMouseX, normMouseY);
+        applyPoseAndIdleAnimation(model, scene, timeSec, normMouseX, normMouseY);
         syncOuterLayers(model);
 
         poseStack.pushPose();
         poseStack.translate(scene.playerX(), scene.playerY(), scene.playerZ());
         poseStack.mulPose(Axis.YP.rotationDegrees(scene.playerYaw()));
 
-        // Vanilla LivingEntityRenderer coordinate flip: model +Y goes downward, feet sit at y = +1.5
-        poseStack.scale(-1.0f, -1.0f, 1.0f);
+        // Authentic vanilla LivingEntityRenderer player scale (0.9375) & Y-flip
+        poseStack.scale(-0.9375f, -0.9375f, 0.9375f);
         poseStack.translate(0.0f, -1.501f, 0.0f);
 
         VertexConsumer vc = bufferSource.getBuffer(RenderType.entityTranslucent(skinLocation));
         model.renderToBuffer(poseStack, vc, packedLight, OverlayTexture.NO_OVERLAY, 1.0f, 1.0f, 1.0f, 1.0f);
+
+        // Render held weapons / equipment directly attached to hand bones
+        renderHeldItem(mc, model, poseStack, bufferSource, HumanoidArm.RIGHT,
+                scene.mainHandItem(), scene.mainHandNbt(), scene.mainHandFallback(), packedLight);
+        renderHeldItem(mc, model, poseStack, bufferSource, HumanoidArm.LEFT,
+                scene.offHandItem(), scene.offHandNbt(), scene.offHandFallback(), packedLight);
+
         poseStack.popPose();
     }
 
-    private void applyPoseAndAnimation(
+    private void renderHeldItem(
+            Minecraft mc,
+            PlayerModel<AbstractClientPlayer> model,
+            PoseStack poseStack,
+            MultiBufferSource bufferSource,
+            HumanoidArm arm,
+            String itemId,
+            String snbt,
+            String fallbackId,
+            int packedLight
+    ) {
+        if ((itemId == null || itemId.isBlank()) && (fallbackId == null || fallbackId.isBlank())) {
+            return;
+        }
+        String cacheKey = itemId + "|" + snbt;
+        boolean primaryFailed = failedCustomItems.contains(cacheKey);
+        ItemStack stack = primaryFailed ? resolveItemStack(fallbackId, "") : resolveItemStack(itemId, snbt);
+        if (stack.isEmpty() && fallbackId != null && !fallbackId.isBlank()) {
+            stack = resolveItemStack(fallbackId, "");
+        }
+        if (stack.isEmpty()) return;
+
+        boolean isLeft = (arm == HumanoidArm.LEFT);
+        ItemDisplayContext ctx = isLeft
+                ? ItemDisplayContext.THIRD_PERSON_LEFT_HAND
+                : ItemDisplayContext.THIRD_PERSON_RIGHT_HAND;
+
+        poseStack.pushPose();
+        try {
+            model.translateToHand(arm, poseStack);
+            poseStack.mulPose(Axis.XP.rotationDegrees(-90.0f));
+            poseStack.mulPose(Axis.YP.rotationDegrees(180.0f));
+            poseStack.translate((isLeft ? -1 : 1) / 16.0f, 0.125f, -0.625f);
+            mc.getItemRenderer().renderStatic(
+                    stack, ctx, packedLight, OverlayTexture.NO_OVERLAY, poseStack, bufferSource, null, 0
+            );
+        } catch (Throwable t) {
+            if (!primaryFailed) {
+                failedCustomItems.add(cacheKey);
+                FibVisuals.LOGGER.warn("Held item '{}' failed on TitleScreen (mc.level==null), falling back to '{}': {}",
+                        itemId, fallbackId, t.toString());
+            }
+        } finally {
+            poseStack.popPose();
+        }
+    }
+
+    private ItemStack resolveItemStack(String itemId, String snbt) {
+        if (itemId == null || itemId.isBlank()) return ItemStack.EMPTY;
+        String key = itemId + "|" + (snbt != null ? snbt : "");
+        return itemCache.computeIfAbsent(key, k -> {
+            ResourceLocation loc = ResourceLocation.tryParse(itemId.trim());
+            if (loc == null) return ItemStack.EMPTY;
+            Optional<Item> opt = BuiltInRegistries.ITEM.getOptional(loc);
+            if (opt.isEmpty() || opt.get() == Items.AIR) return ItemStack.EMPTY;
+            ItemStack stack = new ItemStack(opt.get());
+            if (snbt != null && !snbt.isBlank()) {
+                try {
+                    CompoundTag tag = TagParser.parseTag(snbt);
+                    stack.setTag(tag);
+                } catch (Exception e) {
+                    FibVisuals.LOGGER.warn("Failed to parse held item NBT '{}' for '{}': {}", snbt, itemId, e.toString());
+                }
+            }
+            return stack;
+        });
+    }
+
+    private void applyPoseAndIdleAnimation(
             PlayerModel<AbstractClientPlayer> m,
-            MenuSceneDefinition.PlayerPose pose,
+            MenuSceneDefinition scene,
             float t,
             float normMouseX,
             float normMouseY
     ) {
-        float breath = Mth.sin(t * 1.65f);
-        float slowSway = Mth.sin(t * 0.72f);
+        // Layer 1: Continuous natural breathing & micro-sway
+        float breath = Mth.sin(t * 1.55f);
+        float breathSlow = Mth.sin(t * 0.72f);
 
-        // Smooth natural gaze tracking toward mouse cursor
-        float targetYaw = Mth.clamp(normMouseX * 0.34f, -0.38f, 0.38f);
-        float targetPitch = Mth.clamp(normMouseY * 0.20f, -0.22f, 0.24f);
+        // Layer 2: Periodic organic vigilance micro-actions (6.5s cycle with smoothstep hold)
+        float cycle = (t % 6.5f) / 6.5f;
+        float lookLeftPulse = smoothPulse(cycle, 0.18f, 0.34f, 0.48f);
+        float lookRightPulse = smoothPulse(cycle, 0.62f, 0.76f, 0.90f);
+        float weaponShift = smoothPulse(cycle, 0.42f, 0.52f, 0.64f);
+
+        // Layer 3: Smooth mouse gaze tracking
+        float targetYaw = Mth.clamp(normMouseX * 0.32f, -0.36f, 0.36f);
+        float targetPitch = Mth.clamp(normMouseY * 0.18f, -0.20f, 0.22f);
         smoothHeadYaw += (targetYaw - smoothHeadYaw) * 0.08f;
         smoothHeadPitch += (targetPitch - smoothHeadPitch) * 0.08f;
 
-        switch (pose) {
-            case SIT_CAMPFIRE -> {
-                // Sitting on the log facing the campfire, leaning slightly forward and warming hands
-                float sitDrop = 10.5f; // lowers hips onto the log seat
-                m.body.y = sitDrop;
-                m.head.y = sitDrop + 0.35f + breath * 0.14f;
-                m.rightArm.y = sitDrop + 2.0f + breath * 0.10f;
-                m.leftArm.y = sitDrop + 2.0f + breath * 0.10f;
-                m.rightLeg.y = sitDrop + 11.2f;
-                m.leftLeg.y = sitDrop + 11.2f;
+        boolean twoHanded = scene.twoHanded();
 
-                // Forward lean toward fire + gentle breathing
-                m.body.xRot = 0.16f + breath * 0.022f;
-                m.body.yRot = slowSway * 0.03f;
+        switch (scene.playerPose()) {
+            case STAND_TACTICAL -> {
+                // Balanced combat stance: slight torso angle, braced legs, low-ready armed grip
+                m.body.yRot = -0.18f + breathSlow * 0.025f;
+                m.body.xRot = 0.04f + breath * 0.014f;
+                m.head.y = breath * 0.10f;
 
-                // Legs bent seated & slightly apart
+                // Braced asymmetric stance (left foot slightly forward, right braced back)
+                m.leftLeg.xRot = -0.14f;
+                m.leftLeg.yRot = -0.16f;
+                m.leftLeg.zRot = -0.05f;
+                m.rightLeg.xRot = 0.16f;
+                m.rightLeg.yRot = 0.18f;
+                m.rightLeg.zRot = 0.05f;
+
+                if (twoHanded) {
+                    // Two-handed tactical rifle low-ready stance (non-zombie!)
+                    m.rightArm.y = 2.0f + breath * 0.12f;
+                    m.leftArm.y = 2.0f + breath * 0.12f;
+
+                    m.rightArm.xRot = -0.82f + breath * 0.022f - weaponShift * 0.07f;
+                    m.rightArm.yRot = -0.34f + breathSlow * 0.02f;
+                    m.rightArm.zRot = 0.06f;
+
+                    m.leftArm.xRot = -0.92f + breath * 0.020f - weaponShift * 0.06f;
+                    m.leftArm.yRot = 0.62f - breathSlow * 0.02f;
+                    m.leftArm.zRot = -0.04f;
+                } else {
+                    // Single-handed tactical pistol low-ready stance (clearly visible in close-up)
+                    m.rightArm.y = 2.0f + breath * 0.11f;
+                    m.leftArm.y = 2.0f + breath * 0.10f;
+
+                    m.rightArm.xRot = -0.62f + breath * 0.024f - weaponShift * 0.09f;
+                    m.rightArm.yRot = -0.18f + breathSlow * 0.02f;
+                    m.rightArm.zRot = 0.08f;
+
+                    m.leftArm.xRot = -0.22f - breath * 0.018f;
+                    m.leftArm.yRot = 0.20f;
+                    m.leftArm.zRot = -0.12f;
+                }
+
+                // Alert scanning head animation + mouse gaze
+                float scanYaw = (lookLeftPulse * -0.26f) + (lookRightPulse * 0.22f);
+                m.head.yRot = 0.10f + scanYaw + smoothHeadYaw;
+                m.head.xRot = 0.02f + breath * 0.015f - weaponShift * 0.04f + smoothHeadPitch;
+            }
+            case SIT_ARMED_CAMPFIRE -> {
+                // Authentic seated proportions: hips stay at model y=12 (world y=2.0 log top), zero ground sinking!
+                m.body.xRot = 0.10f + breath * 0.018f;
+                m.body.yRot = -0.08f + breathSlow * 0.025f;
+                m.head.y = 0.15f + breath * 0.12f;
+
+                // Legs bent forward naturally off the front edge of the spruce log
                 m.rightLeg.xRot = -1.36f;
-                m.rightLeg.yRot = 0.22f;
+                m.rightLeg.yRot = 0.24f;
                 m.rightLeg.zRot = 0.06f;
-                m.leftLeg.xRot = -1.28f;
-                m.leftLeg.yRot = -0.26f;
-                m.leftLeg.zRot = -0.06f;
+                m.leftLeg.xRot = -1.26f;
+                m.leftLeg.yRot = -0.22f;
+                m.leftLeg.zRot = -0.05f;
 
-                // Hands held forward toward the flames with subtle warming/rubbing motion
-                float warmCycle = Mth.sin(t * 2.4f);
-                float warmAlt = Mth.cos(t * 1.9f);
-                m.rightArm.xRot = -0.84f + warmCycle * 0.045f + breath * 0.02f;
-                m.rightArm.yRot = -0.28f + warmAlt * 0.035f;
-                m.rightArm.zRot = -0.14f;
+                if (twoHanded) {
+                    // Rifle held diagonally across lap in seated guard readiness
+                    m.rightArm.xRot = -0.68f + breath * 0.022f - weaponShift * 0.05f;
+                    m.rightArm.yRot = -0.30f;
+                    m.rightArm.zRot = 0.08f;
 
-                m.leftArm.xRot = -0.80f - warmCycle * 0.045f + breath * 0.02f;
-                m.leftArm.yRot = 0.30f - warmAlt * 0.035f;
-                m.leftArm.zRot = 0.14f;
+                    m.leftArm.xRot = -0.76f + breath * 0.020f - weaponShift * 0.04f;
+                    m.leftArm.yRot = 0.56f;
+                    m.leftArm.zRot = -0.05f;
+                } else {
+                    // Armed vigilance seated pose: right hand holds weapon angled down-ready beside knee,
+                    // left arm rests naturally across knee / slightly toward fire (zero zombie double-reach!)
+                    m.rightArm.xRot = -0.42f + breath * 0.024f - weaponShift * 0.08f;
+                    m.rightArm.yRot = -0.18f;
+                    m.rightArm.zRot = 0.14f;
 
-                // Head: gently watches fire, subtly tracks mouse
-                float glance = Mth.sin(t * 0.45f) * 0.07f;
-                m.head.yRot = -0.08f + glance + smoothHeadYaw;
-                m.head.xRot = 0.14f + breath * 0.018f + smoothHeadPitch;
+                    m.leftArm.xRot = -0.62f + breath * 0.018f;
+                    m.leftArm.yRot = 0.34f + Mth.sin(t * 1.4f) * 0.04f;
+                    m.leftArm.zRot = -0.08f;
+                }
+
+                // Periodically glances down at campfire, then lifts head to scan the dark perimeter
+                float fireGlancePitch = lookLeftPulse * 0.14f - lookRightPulse * 0.05f;
+                float scanYaw = (lookLeftPulse * -0.16f) + (lookRightPulse * 0.24f);
+                m.head.yRot = 0.08f + scanYaw + smoothHeadYaw;
+                m.head.xRot = 0.08f + fireGlancePitch + breath * 0.016f + smoothHeadPitch;
             }
             case STAND_WATCH -> {
-                // Alert sentry stance at the quarantine checkpoint
-                m.body.xRot = 0.04f + breath * 0.015f;
-                m.body.yRot = -0.12f + slowSway * 0.04f;
+                m.body.xRot = 0.03f + breath * 0.015f;
+                m.body.yRot = -0.10f + breathSlow * 0.03f;
+                m.head.y = breath * 0.10f;
 
-                m.rightArm.xRot = -0.18f + breath * 0.025f;
+                m.rightArm.xRot = -0.26f + breath * 0.022f;
                 m.rightArm.zRot = 0.08f;
-                m.leftArm.xRot = -0.35f - breath * 0.02f;
-                m.leftArm.yRot = 0.18f;
-                m.leftArm.zRot = -0.10f;
+                m.leftArm.xRot = -0.34f - breath * 0.018f;
+                m.leftArm.yRot = 0.16f;
+                m.leftArm.zRot = -0.08f;
 
-                m.rightLeg.xRot = -0.06f;
-                m.rightLeg.yRot = 0.12f;
-                m.rightLeg.zRot = 0.04f;
-                m.leftLeg.xRot = 0.08f;
-                m.leftLeg.yRot = -0.14f;
-                m.leftLeg.zRot = -0.04f;
+                m.rightLeg.xRot = 0.10f;
+                m.rightLeg.yRot = 0.14f;
+                m.leftLeg.xRot = -0.08f;
+                m.leftLeg.yRot = -0.12f;
 
-                float scan = Mth.sin(t * 0.55f) * 0.16f;
-                m.head.yRot = 0.12f + scan + smoothHeadYaw;
+                float scanYaw = (lookLeftPulse * -0.22f) + (lookRightPulse * 0.22f);
+                m.head.yRot = 0.06f + scanYaw + smoothHeadYaw;
                 m.head.xRot = -0.02f + breath * 0.015f + smoothHeadPitch;
             }
             case SIT_REST -> {
-                float sitDrop = 10.5f;
-                m.body.y = sitDrop;
-                m.head.y = sitDrop + 0.5f + breath * 0.15f;
-                m.rightArm.y = sitDrop + 2.1f;
-                m.leftArm.y = sitDrop + 2.1f;
-                m.rightLeg.y = sitDrop + 11.2f;
-                m.leftLeg.y = sitDrop + 11.2f;
+                m.body.xRot = 0.14f + breath * 0.02f;
+                m.head.y = 0.20f + breath * 0.12f;
 
-                m.body.xRot = 0.22f + breath * 0.025f;
-                m.rightLeg.xRot = -1.40f;
-                m.rightLeg.yRot = 0.25f;
-                m.leftLeg.xRot = -1.35f;
-                m.leftLeg.yRot = -0.22f;
+                m.rightLeg.xRot = -1.38f;
+                m.rightLeg.yRot = 0.22f;
+                m.leftLeg.xRot = -1.32f;
+                m.leftLeg.yRot = -0.20f;
 
-                m.rightArm.xRot = -0.58f;
-                m.rightArm.zRot = -0.08f;
-                m.leftArm.xRot = -0.55f;
-                m.leftArm.zRot = 0.08f;
+                m.rightArm.xRot = -0.36f + breath * 0.018f;
+                m.rightArm.zRot = 0.10f;
+                m.leftArm.xRot = -0.40f + breath * 0.018f;
+                m.leftArm.zRot = -0.10f;
 
-                m.head.yRot = smoothHeadYaw * 0.85f;
-                m.head.xRot = 0.20f + breath * 0.02f + smoothHeadPitch;
+                m.head.yRot = smoothHeadYaw * 0.85f + (lookRightPulse * 0.18f);
+                m.head.xRot = 0.12f + breath * 0.018f + smoothHeadPitch;
             }
         }
+    }
+
+    /**
+     * Smooth bell-shaped envelope in [0, 1] peaking between tStart -> tPeak -> tEnd.
+     */
+    private static float smoothPulse(float t, float tStart, float tPeak, float tEnd) {
+        if (t <= tStart || t >= tEnd) return 0.0f;
+        float u = t < tPeak
+                ? (t - tStart) / Math.max(0.001f, tPeak - tStart)
+                : (tEnd - t) / Math.max(0.001f, tEnd - tPeak);
+        return u * u * (3.0f - 2.0f * u);
     }
 
     private static void resetModelParts(PlayerModel<AbstractClientPlayer> m) {
