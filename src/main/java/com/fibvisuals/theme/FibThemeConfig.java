@@ -43,22 +43,38 @@ public final class FibThemeConfig {
     private int accentColor = 0xFFFF1F1F;
     private int backgroundColor = 0xFF0D0A0C;
 
-    private String wallpaperMode = "parallax";
+    private String wallpaperMode = "slideshow";
     private final List<WallpaperLayer> layers = new ArrayList<>();
+    private final List<ResourceLocation> slides = new ArrayList<>();
+    private float slideDurationSeconds = 8.5f;
+    private float fadeDurationSeconds = 1.6f;
+    private float kenBurnsZoom = 0.045f;
+    private boolean shuffleSlides = true;
     private String sequencePrefix = "fibvisuals:textures/gui/wallpaper_seq/frame_";
     private int sequenceFrameCount = 0;
     private int sequenceFps = 12;
-    private int sporeCount = 48;
+    private int sporeCount = 36;
     private float grainStrength = 0.08f;
-    private float scanlineAlpha = 0.05f;
+    private float scanlineAlpha = 0.04f;
 
     private final List<NoticeEntry> notices = new ArrayList<>();
     private final List<String> loadingTips = new ArrayList<>();
     private final List<DlcBadge> dlcBadges = new ArrayList<>();
 
     private FibThemeConfig() {
+        populateDefaultSlides();
         loadingTips.add("档案 01：隔离协议失效后，旧世界军工义体与禁忌巫术成为仅存的两条防线。");
         notices.add(new NoticeEntry("PRE-RELEASE", "隔离区终端已上线", "本版本为《菌染亵渎》预发布切片。"));
+    }
+
+    private void populateDefaultSlides() {
+        slides.clear();
+        for (int i = 1; i <= 5; i++) {
+            slides.add(ResourceLocation.fromNamespaceAndPath(
+                    FibVisuals.MOD_ID,
+                    String.format("textures/gui/wallpaper/loading_%02d.jpg", i)
+            ));
+        }
     }
 
     public static FibThemeConfig get() {
@@ -74,6 +90,7 @@ public final class FibThemeConfig {
     public synchronized void reload(ResourceManager rm) {
         loaded = true;
         layers.clear();
+        slides.clear();
         notices.clear();
         loadingTips.clear();
         dlcBadges.clear();
@@ -86,6 +103,10 @@ public final class FibThemeConfig {
             } catch (Exception e) {
                 FibVisuals.LOGGER.warn("Failed to parse base theme.json: {}", e.toString());
             }
+        }
+
+        if (slides.isEmpty()) {
+            populateDefaultSlides();
         }
 
         // Discover DLC extensions across all loaded resource namespaces
@@ -103,8 +124,8 @@ public final class FibThemeConfig {
         if (loadingTips.isEmpty()) {
             loadingTips.add("正在同步隔离区档案...");
         }
-        FibVisuals.LOGGER.info("Loaded fibvisuals theme: {} layers, {} notices, {} tips, {} DLC extensions",
-                layers.size(), notices.size(), loadingTips.size(), dlcBadges.size());
+        FibVisuals.LOGGER.info("Loaded fibvisuals theme: mode={}, {} slides, {} layers, {} notices, {} tips, {} DLC extensions",
+                wallpaperMode, slides.size(), layers.size(), notices.size(), loadingTips.size(), dlcBadges.size());
     }
 
     private void applyBaseTheme(JsonObject root) {
@@ -119,10 +140,28 @@ public final class FibThemeConfig {
 
         if (root.has("wallpaper") && root.get("wallpaper").isJsonObject()) {
             JsonObject wp = root.getAsJsonObject("wallpaper");
-            wallpaperMode = getStr(wp, "mode", "parallax");
-            sporeCount = Math.max(0, Math.min(180, getInt(wp, "spore_count", 48)));
+            wallpaperMode = getStr(wp, "mode", "slideshow");
+            sporeCount = Math.max(0, Math.min(180, getInt(wp, "spore_count", 36)));
             grainStrength = getFloat(wp, "grain_strength", 0.08f);
-            scanlineAlpha = getFloat(wp, "scanline_alpha", 0.05f);
+            scanlineAlpha = getFloat(wp, "scanline_alpha", 0.04f);
+
+            if (wp.has("slideshow") && wp.get("slideshow").isJsonObject()) {
+                JsonObject ss = wp.getAsJsonObject("slideshow");
+                slideDurationSeconds = Math.max(2.5f, getFloat(ss, "slide_duration_seconds", 8.5f));
+                fadeDurationSeconds = Math.max(0.2f, Math.min(slideDurationSeconds * 0.45f, getFloat(ss, "fade_duration_seconds", 1.6f)));
+                kenBurnsZoom = Math.max(0.0f, Math.min(0.18f, getFloat(ss, "ken_burns_zoom", 0.045f)));
+                shuffleSlides = getBool(ss, "shuffle", true);
+                if (ss.has("slides") && ss.get("slides").isJsonArray()) {
+                    for (JsonElement el : ss.getAsJsonArray("slides")) {
+                        if (el.isJsonPrimitive()) {
+                            ResourceLocation rl = ResourceLocation.tryParse(el.getAsString().trim());
+                            if (rl != null) {
+                                slides.add(rl);
+                            }
+                        }
+                    }
+                }
+            }
 
             if (wp.has("layers") && wp.get("layers").isJsonArray()) {
                 for (JsonElement el : wp.getAsJsonArray("layers")) {
@@ -155,6 +194,17 @@ public final class FibThemeConfig {
         int badgeColor = parseHexColor(getStr(ext, "accent_color", "#FF1F1F"), accentColor);
         dlcBadges.add(new DlcBadge(namespace, name, version, badgeColor));
 
+        if (ext.has("override_wallpaper_slides") && ext.get("override_wallpaper_slides").isJsonArray()) {
+            slides.clear();
+            for (JsonElement el : ext.getAsJsonArray("override_wallpaper_slides")) {
+                if (el.isJsonPrimitive()) {
+                    ResourceLocation rl = ResourceLocation.tryParse(el.getAsString().trim());
+                    if (rl != null) {
+                        slides.add(rl);
+                    }
+                }
+            }
+        }
         if (ext.has("override_wallpaper_layers") && ext.get("override_wallpaper_layers").isJsonArray()) {
             layers.clear();
             for (JsonElement el : ext.getAsJsonArray("override_wallpaper_layers")) {
@@ -235,6 +285,11 @@ public final class FibThemeConfig {
     public int getBackgroundColor() { return backgroundColor; }
     public String getWallpaperMode() { return wallpaperMode; }
     public List<WallpaperLayer> getLayers() { return Collections.unmodifiableList(layers); }
+    public List<ResourceLocation> getSlides() { return Collections.unmodifiableList(slides); }
+    public float getSlideDurationSeconds() { return slideDurationSeconds; }
+    public float getFadeDurationSeconds() { return fadeDurationSeconds; }
+    public float getKenBurnsZoom() { return kenBurnsZoom; }
+    public boolean isShuffleSlides() { return shuffleSlides; }
     public String getSequencePrefix() { return sequencePrefix; }
     public int getSequenceFrameCount() { return sequenceFrameCount; }
     public int getSequenceFps() { return sequenceFps; }

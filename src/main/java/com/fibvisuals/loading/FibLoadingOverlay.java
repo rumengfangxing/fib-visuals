@@ -18,7 +18,7 @@ import java.util.function.Consumer;
 /**
  * Stage 2 custom LoadingOverlay.
  * Smoothly fades from Stage 1's dark film-grain backdrop into the live WallpaperRenderer,
- * and hands off seamlessly to FibTitleScreen with zero black flash.
+ * and crossfades seamlessly into FibTitleScreen (3D scene or 2D wallpaper) with zero cut.
  */
 public class FibLoadingOverlay extends LoadingOverlay {
     private static final String STAGE2_REVEAL_PROP = "fibvisuals.stage2.reveal";
@@ -102,15 +102,14 @@ public class FibLoadingOverlay extends LoadingOverlay {
             fibMc.screen.render(g, mouseX, mouseY, partialTick);
         }
 
-        // When fading into FibTitleScreen, the screen underneath already renders the exact same live WallpaperRenderer
-        boolean fadingIntoFibTitle = fadeOutStartMs >= 0L
+        // When fading into 2D FibTitleScreen, the screen underneath already renders the exact same live WallpaperRenderer.
+        // When 3D menu scene is enabled, keep rendering WallpaperRenderer with overlayAlpha so the wallpaper crossfades smoothly into the 3D scene.
+        boolean fadingInto2dFibTitle = fadeOutStartMs >= 0L
+                && !theme.isEnable3dMenuScene()
                 && fibMc.screen != null
                 && fibMc.screen.getClass().getName().equals("com.fibvisuals.menu.FibTitleScreen");
-        if (!fadingIntoFibTitle) {
+        if (!fadingInto2dFibTitle) {
             WallpaperRenderer.get().render(g, w, h, mouseX, mouseY, overlayAlpha);
-        } else if (theme.isEnable3dMenuScene()) {
-            int veilAlpha = Math.max(0, Math.min(255, Math.round(overlayAlpha * 235f)));
-            g.fill(0, 0, w, h, (veilAlpha << 24) | 0x0C090B);
         }
 
         // Progress calculation
@@ -120,9 +119,9 @@ public class FibLoadingOverlay extends LoadingOverlay {
         Font font = fibMc.font;
         int accent = WallpaperRenderer.withAlpha(theme.getAccentColor(), overlayAlpha);
         int white = WallpaperRenderer.withAlpha(0xFFF4F1F2, overlayAlpha);
-        int muted = WallpaperRenderer.withAlpha(0xFFB6AEB2, overlayAlpha * 0.9f);
+        int muted = WallpaperRenderer.withAlpha(0xFFD0C8CC, overlayAlpha * 0.92f);
 
-        // Center brand wordmark
+        // Center brand wordmark (with subtle drop shadow for crisp contrast over wallpapers)
         String title = theme.getBrandTitle();
         float titleScale = Math.max(1.5f, Math.min(2.6f, w / 340.0f));
         int titleY = (int) (h * 0.40f);
@@ -130,21 +129,21 @@ public class FibLoadingOverlay extends LoadingOverlay {
         g.pose().translate(w / 2.0f, titleY, 0.0f);
         g.pose().scale(titleScale, titleScale, 1.0f);
         int tw = font.width(title);
-        g.drawString(font, title, -tw / 2, 0, white, false);
+        g.drawString(font, title, -tw / 2, 0, white, true);
         g.pose().popPose();
 
         // Subtitle + crimson divider
         String subtitle = theme.getBrandSubtitle();
         int subY = titleY + (int) (13 * titleScale);
         int subW = font.width(subtitle);
-        g.drawString(font, subtitle, (w - subW) / 2, subY, accent, false);
+        g.drawString(font, subtitle, (w - subW) / 2, subY, accent, true);
 
         // Hairline progress bar
         int barW = Math.min(360, (int) (w * 0.62f));
         int barH = 2;
         int barX = (w - barW) / 2;
         int barY = (int) (h * 0.78f);
-        int trackColor = WallpaperRenderer.withAlpha(0xFF42181C, overlayAlpha * 0.75f);
+        int trackColor = WallpaperRenderer.withAlpha(0xFF3A1519, overlayAlpha * 0.80f);
         g.fill(barX, barY, barX + barW, barY + barH, trackColor);
         g.fill(barX, barY, barX + Math.round(barW * smoothProgress), barY + barH, accent);
 
@@ -154,8 +153,8 @@ public class FibLoadingOverlay extends LoadingOverlay {
                 : (smoothProgress < 0.85f ? "fibvisuals.loading.status.resources" : "fibvisuals.loading.status.finalize");
         String status = Component.translatable(statusKey).getString();
         String pct = Math.round(smoothProgress * 100f) + "%";
-        g.drawString(font, status, barX, barY - 12, muted, false);
-        g.drawString(font, pct, barX + barW - font.width(pct), barY - 12, accent, false);
+        g.drawString(font, status, barX, barY - 12, muted, true);
+        g.drawString(font, pct, barX + barW - font.width(pct), barY - 12, accent, true);
 
         // Rotating lore tip from theme.json / DLC extensions
         List<String> tips = theme.getLoadingTips();
@@ -163,7 +162,7 @@ public class FibLoadingOverlay extends LoadingOverlay {
             int tipIdx = (int) ((now - openTimeMs) / 4800L) % tips.size();
             String tip = tips.get(tipIdx);
             int tipW = font.width(tip);
-            g.drawString(font, tip, Math.max(16, (w - tipW) / 2), barY + 12, muted, false);
+            g.drawString(font, tip, Math.max(16, (w - tipW) / 2), barY + 12, muted, true);
         }
 
         renderedFrames++;

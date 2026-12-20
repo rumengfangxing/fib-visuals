@@ -23,7 +23,20 @@
     "show_progress_line": true
   },
   "wallpaper": {
-    "mode": "parallax",
+    "mode": "slideshow",
+    "slideshow": {
+      "slide_duration_seconds": 8.5,
+      "fade_duration_seconds": 1.6,
+      "ken_burns_zoom": 0.045,
+      "shuffle": true,
+      "slides": [
+        "fibvisuals:textures/gui/wallpaper/loading_01.jpg",
+        "fibvisuals:textures/gui/wallpaper/loading_02.jpg",
+        "fibvisuals:textures/gui/wallpaper/loading_03.jpg",
+        "fibvisuals:textures/gui/wallpaper/loading_04.jpg",
+        "fibvisuals:textures/gui/wallpaper/loading_05.jpg"
+      ]
+    },
     "layers": [
       {
         "texture": "fibvisuals:textures/gui/wallpaper/bg_far.png",
@@ -41,9 +54,9 @@
       "frame_count": 0,
       "fps": 12
     },
-    "spore_count": 48,
+    "spore_count": 36,
     "grain_strength": 0.08,
-    "scanline_alpha": 0.05
+    "scanline_alpha": 0.04
   },
   "notices": [
     {
