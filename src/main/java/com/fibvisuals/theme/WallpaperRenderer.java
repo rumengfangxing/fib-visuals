@@ -15,6 +15,7 @@ import net.minecraft.client.renderer.texture.DynamicTexture;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.packs.resources.Resource;
 import net.minecraft.server.packs.resources.ResourceManager;
+import net.minecraft.util.Mth;
 import org.joml.Matrix4f;
 
 import javax.annotation.Nullable;
@@ -45,26 +46,39 @@ import java.util.stream.Stream;
  * Shared continuous-time dynamic wallpaper renderer used by:
  * Stage 2 (FibLoadingOverlay), Dirt-Screen replacement, and Stage 3 (FibTitleScreen fallback).
  *
- * Performance & lifecycle design:
- * - Frame-1 fast decode of slide 0 via DataBufferByte BGR->ABGR fast-path; remaining slides decode
- *   asynchronously on Util.backgroundExecutor() and upload at most 1 texture per frame (zero hitch).
- * - Priority 1: external hot-drop folder config/fibvisuals/wallpapers/ (auto-created with README.txt).
- * - Priority 2: bundled jar classpath / ResourceManager slides (loading_01..05.jpg).
+ * Wallpaper-first presentation (Option C):
+ * - Locks onto ONE chosen wallpaper per loading session (no restless auto-slideshow / PPT crossfade).
+ * - Ultra-restrained ambient breathing zoom + gentle mouse parallax + floating fungal spores + soft edge vignette.
+ * - Optional manual wallpaper switch via click / arrow keys using a clean Dip-to-Dark breath transition (zero ghosting).
+ * - Background async decoding never jumps or mutates the currently displayed slide index.
  * - Full releaseTextures(mc) hook called on world join (LoggingIn) so in-game VRAM overhead is ~0 MiB.
- * - Single-draw-call batched BufferBuilder CRT scanlines and sub-pixel object-fit: cover Ken Burns zoom.
  */
 public final class WallpaperRenderer {
     private static final WallpaperRenderer INSTANCE = new WallpaperRenderer();
+    private static final float SWITCH_DIP_OUT_SEC = 0.26f;
+    private static final float SWITCH_DIP_IN_SEC = 0.38f;
+    private static final int SWITCH_DARK_RGB = 0x080608;
 
     private final long startNanos = System.nanoTime();
     private final Map<ResourceLocation, Boolean> textureExistsCache = new ConcurrentHashMap<>();
     private final List<LoadedSlide> loadedSlides = new ArrayList<>();
     private final Queue<DecodedSlide> pendingUploads = new ConcurrentLinkedQueue<>();
     private final AtomicInteger loadGeneration = new AtomicInteger(0);
+    private final Random sessionRng = new Random();
 
     private boolean slidesInitialized = false;
     private volatile boolean slidesDirty = false;
     private boolean externalDirInitialized = false;
+    private int externalFileSignature = 0;
+
+    // Locked single-wallpaper state & manual Dip-to-Dark switch state
+    private int currentSlideIndex = 0;
+    private int lastSessionSlideIndex = -1;
+    private int pendingSwitchIndex = -1;
+    private boolean switchingOut = false;
+    private boolean switchingIn = false;
+    private float switchElapsedSec = 0.0f;
+    private long lastRenderNanos = System.nanoTime();
 
     private Spore[] spores = new Spore[0];
     private float smoothMouseX = 0.0f;
@@ -92,9 +106,79 @@ public final class WallpaperRenderer {
         return INSTANCE;
     }
 
+    /**
+     * Called on ResourceManager reload. Only refreshes ResourceLocation existence cache and marks slides dirty
+     * if external hot-drop files actually changed — never interrupts an active Stage 2 wallpaper mid-load.
+     */
+    public void onResourceReload(Minecraft mc) {
+        textureExistsCache.clear();
+        if (mc != null && slidesInitialized) {
+            Path externalDir = mc.gameDirectory.toPath().resolve("config").resolve("fibvisuals").resolve("wallpapers");
+            int newSig = computeExternalSignature(listExternalWallpapers(externalDir));
+            if (newSig != externalFileSignature) {
+                slidesDirty = true;
+            }
+        }
+    }
+
     public void invalidateCache() {
         textureExistsCache.clear();
         slidesDirty = true;
+    }
+
+    /**
+     * Begins a fresh loading session by picking a different wallpaper (without repeating the last one)
+     * when multiple wallpapers are already loaded.
+     */
+    public void beginNewSession() {
+        int count = loadedSlides.size();
+        if (count <= 1) {
+            currentSlideIndex = 0;
+            return;
+        }
+        int next = sessionRng.nextInt(count);
+        if (next == lastSessionSlideIndex) {
+            next = (next + 1 + sessionRng.nextInt(count - 1)) % count;
+        }
+        currentSlideIndex = next;
+        lastSessionSlideIndex = next;
+        pendingSwitchIndex = -1;
+        switchingOut = false;
+        switchingIn = false;
+        switchElapsedSec = 0.0f;
+    }
+
+    /**
+     * Manually switches wallpaper with a smooth Dip-to-Dark breath transition (delta = +1 next, -1 prev).
+     * Returns true if a switch was triggered.
+     */
+    public boolean requestManualSwitch(int delta) {
+        int count = loadedSlides.size();
+        if (count <= 1) {
+            return false;
+        }
+        int baseIdx = (pendingSwitchIndex >= 0 && pendingSwitchIndex < count) ? pendingSwitchIndex : currentSlideIndex;
+        int target = Math.floorMod(baseIdx + delta, count);
+        if (target == currentSlideIndex && !switchingOut) {
+            return false;
+        }
+        pendingSwitchIndex = target;
+        if (!switchingOut) {
+            switchingOut = true;
+            switchingIn = false;
+            switchElapsedSec = 0.0f;
+        }
+        return true;
+    }
+
+    public int getLoadedSlideCount() {
+        return loadedSlides.size();
+    }
+
+    public int getCurrentSlideDisplayIndex() {
+        int count = loadedSlides.size();
+        if (count <= 0) return 0;
+        return Math.floorMod(currentSlideIndex, count) + 1;
     }
 
     /**
@@ -120,6 +204,10 @@ public final class WallpaperRenderer {
             }
             slidesInitialized = false;
             slidesDirty = false;
+            currentSlideIndex = 0;
+            pendingSwitchIndex = -1;
+            switchingOut = false;
+            switchingIn = false;
         };
         if (RenderSystem.isOnRenderThread()) {
             task.run();
@@ -151,24 +239,28 @@ public final class WallpaperRenderer {
             initSpores(theme.getSporeCount());
         }
 
+        long nowNanos = System.nanoTime();
+        float dt = Math.max(0.001f, Math.min(0.05f, (nowNanos - lastRenderNanos) / 1_000_000_000.0f));
+        lastRenderNanos = nowNanos;
+
         float t = elapsedSeconds();
         float targetNx = width > 0 ? (mouseX / width - 0.5f) : 0f;
         float targetNy = height > 0 ? (mouseY / height - 0.5f) : 0f;
-        smoothMouseX += (targetNx - smoothMouseX) * 0.06f;
-        smoothMouseY += (targetNy - smoothMouseY) * 0.06f;
+        smoothMouseX += (targetNx - smoothMouseX) * 0.05f;
+        smoothMouseY += (targetNy - smoothMouseY) * 0.05f;
 
         // 1. Base charcoal-black backdrop
         int bg = withAlpha(theme.getBackgroundColor(), overlayAlpha);
         g.fill(0, 0, width, height, bg);
 
-        // 2. Dynamic wallpaper: slideshow (default), sequence, or parallax layers
+        // 2. Dynamic wallpaper: locked single wallpaper (default), sequence, or parallax layers
         boolean drewTexture = false;
         String mode = theme.getWallpaperMode();
-        if ("slideshow".equalsIgnoreCase(mode)) {
+        if ("slideshow".equalsIgnoreCase(mode) || "wallpaper".equalsIgnoreCase(mode)) {
             ensureSlidesLoaded(mc, theme);
             uploadOnePendingSlide(mc);
             if (!loadedSlides.isEmpty()) {
-                renderSlideshow(g, width, height, t, theme, overlayAlpha);
+                renderLockedWallpaper(g, width, height, t, dt, overlayAlpha);
                 drewTexture = true;
             }
         } else if ("sequence".equalsIgnoreCase(mode) && theme.getSequenceFrameCount() > 0) {
@@ -194,7 +286,7 @@ public final class WallpaperRenderer {
                 ensureSlidesLoaded(mc, theme);
                 uploadOnePendingSlide(mc);
                 if (!loadedSlides.isEmpty()) {
-                    renderSlideshow(g, width, height, t, theme, overlayAlpha);
+                    renderLockedWallpaper(g, width, height, t, dt, overlayAlpha);
                     drewTexture = true;
                 }
             }
@@ -205,8 +297,8 @@ public final class WallpaperRenderer {
         }
 
         // 3. Subtle dark scrim calibrated for dark voxel scenes + crisp UI legibility
-        int topScrim = withAlpha(0xFF0A0709, 0.22f * overlayAlpha);
-        int botScrim = withAlpha(0xFF060405, 0.58f * overlayAlpha);
+        int topScrim = withAlpha(0xFF0A0709, 0.20f * overlayAlpha);
+        int botScrim = withAlpha(0xFF060405, 0.56f * overlayAlpha);
         g.fillGradient(0, 0, width, height, topScrim, botScrim);
 
         // 4. Floating fungal spores / film dust particles
@@ -218,10 +310,94 @@ public final class WallpaperRenderer {
             renderScanlinesBatched(g, width, height, scanA);
         }
 
-        // 6. Framing vignette bars
-        int edgeColor = withAlpha(0xFF050304, 0.42f * overlayAlpha);
-        g.fill(0, 0, 10, height, edgeColor);
-        g.fill(width - 10, 0, width, height, edgeColor);
+        // 6. Soft cinematic 4-edge gradient vignette (replaces hard 10px side bars)
+        renderSoftVignette(g, width, height, overlayAlpha);
+    }
+
+    private void renderLockedWallpaper(GuiGraphics g, int width, int height, float t, float dt, float overlayAlpha) {
+        int count = loadedSlides.size();
+        if (count <= 0) {
+            return;
+        }
+        if (currentSlideIndex < 0 || currentSlideIndex >= count) {
+            currentSlideIndex = 0;
+        }
+
+        // Advance manual Dip-to-Dark breath transition if active
+        float switchDarkAlpha = 0.0f;
+        if (switchingOut) {
+            switchElapsedSec += dt;
+            float u = Mth.clamp(switchElapsedSec / SWITCH_DIP_OUT_SEC, 0.0f, 1.0f);
+            switchDarkAlpha = smoothstep(u);
+            if (u >= 1.0f) {
+                if (pendingSwitchIndex >= 0 && pendingSwitchIndex < count) {
+                    currentSlideIndex = pendingSwitchIndex;
+                    lastSessionSlideIndex = currentSlideIndex;
+                }
+                pendingSwitchIndex = -1;
+                switchingOut = false;
+                switchingIn = true;
+                switchElapsedSec = 0.0f;
+                switchDarkAlpha = 1.0f;
+            }
+        } else if (switchingIn) {
+            switchElapsedSec += dt;
+            float u = Mth.clamp(switchElapsedSec / SWITCH_DIP_IN_SEC, 0.0f, 1.0f);
+            switchDarkAlpha = 1.0f - smoothstep(u);
+            if (u >= 1.0f) {
+                switchingIn = false;
+                switchElapsedSec = 0.0f;
+                switchDarkAlpha = 0.0f;
+            }
+        }
+
+        // Ultra-restrained wallpaper breathing: 1.02x base + gentle ±0.8% 28-second breath + subtle mouse parallax
+        float breath = (float) Math.sin(t * 0.22f);
+        float zoom = 1.022f + 0.008f * breath;
+        float ox = -smoothMouseX * width * 0.008f;
+        float oy = -smoothMouseY * height * 0.006f;
+
+        drawCoverSubpixel(g, loadedSlides.get(currentSlideIndex), width, height, zoom, ox, oy, overlayAlpha);
+
+        if (switchDarkAlpha > 0.004f) {
+            int a = Math.max(0, Math.min(255, Math.round(switchDarkAlpha * overlayAlpha * 255.0f)));
+            if (a > 0) {
+                g.fill(0, 0, width, height, (a << 24) | SWITCH_DARK_RGB);
+            }
+        }
+    }
+
+    private void renderSoftVignette(GuiGraphics g, int width, int height, float overlayAlpha) {
+        g.flush();
+        Matrix4f mat = g.pose().last().pose();
+        RenderSystem.enableBlend();
+        RenderSystem.defaultBlendFunc();
+        RenderSystem.setShader(GameRenderer::getPositionColorShader);
+
+        float edgeA = 0.44f * Mth.clamp(overlayAlpha, 0.0f, 1.0f);
+        float sideW = Math.max(24.0f, width * 0.08f);
+        float topH = Math.max(18.0f, height * 0.07f);
+
+        Tesselator tess = Tesselator.getInstance();
+        BufferBuilder bb = tess.getBuilder();
+        bb.begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.POSITION_COLOR);
+        // Left edge fade
+        bb.vertex(mat, 0, height, 0).color(0.02f, 0.01f, 0.015f, edgeA).endVertex();
+        bb.vertex(mat, sideW, height, 0).color(0.02f, 0.01f, 0.015f, 0.0f).endVertex();
+        bb.vertex(mat, sideW, 0, 0).color(0.02f, 0.01f, 0.015f, 0.0f).endVertex();
+        bb.vertex(mat, 0, 0, 0).color(0.02f, 0.01f, 0.015f, edgeA).endVertex();
+        // Right edge fade
+        bb.vertex(mat, width - sideW, height, 0).color(0.02f, 0.01f, 0.015f, 0.0f).endVertex();
+        bb.vertex(mat, width, height, 0).color(0.02f, 0.01f, 0.015f, edgeA).endVertex();
+        bb.vertex(mat, width, 0, 0).color(0.02f, 0.01f, 0.015f, edgeA).endVertex();
+        bb.vertex(mat, width - sideW, 0, 0).color(0.02f, 0.01f, 0.015f, 0.0f).endVertex();
+        // Top subtle crown fade
+        bb.vertex(mat, 0, topH, 0).color(0.02f, 0.01f, 0.015f, 0.0f).endVertex();
+        bb.vertex(mat, width, topH, 0).color(0.02f, 0.01f, 0.015f, 0.0f).endVertex();
+        bb.vertex(mat, width, 0, 0).color(0.02f, 0.01f, 0.015f, edgeA * 0.7f).endVertex();
+        bb.vertex(mat, 0, 0, 0).color(0.02f, 0.01f, 0.015f, edgeA * 0.7f).endVertex();
+        tess.end();
+        RenderSystem.disableBlend();
     }
 
     private void ensureSlidesLoaded(Minecraft mc, FibThemeConfig theme) {
@@ -240,11 +416,16 @@ public final class WallpaperRenderer {
             }
         }
         loadedSlides.clear();
+        currentSlideIndex = 0;
+        pendingSwitchIndex = -1;
+        switchingOut = false;
+        switchingIn = false;
 
         // Priority 1: External hot-drop directory config/fibvisuals/wallpapers/
         Path externalDir = mc.gameDirectory.toPath().resolve("config").resolve("fibvisuals").resolve("wallpapers");
         ensureExternalDirReady(externalDir);
         List<Path> externalFiles = listExternalWallpapers(externalDir);
+        externalFileSignature = computeExternalSignature(externalFiles);
 
         List<SlideSource> sources = new ArrayList<>();
         if (!externalFiles.isEmpty()) {
@@ -262,20 +443,22 @@ public final class WallpaperRenderer {
         }
 
         if (theme.isShuffleSlides() && sources.size() > 1) {
-            Collections.shuffle(sources, new Random());
+            Collections.shuffle(sources, sessionRng);
         }
 
-        // Decode & upload ONLY slide 0 synchronously for instant Frame-1 display
+        // Decode & upload ONLY slide 0 synchronously for instant Frame-1 display;
+        // slide 0 stays locked as the session wallpaper while slides 1..N decode silently in background.
         SlideSource first = sources.get(0);
         NativeImage firstImg = decodeSource(mc, first);
         if (firstImg != null) {
             LoadedSlide uploaded = uploadNativeImage(mc, firstImg, "fibvisuals_wp_" + gen + "_0", first.label());
             if (uploaded != null) {
                 loadedSlides.add(uploaded);
+                currentSlideIndex = 0;
+                lastSessionSlideIndex = 0;
             }
         }
 
-        // Decode remaining slides asynchronously off the Render thread to eliminate Frame-1 hitching
         if (sources.size() > 1) {
             List<SlideSource> rest = List.copyOf(sources.subList(1, sources.size()));
             Util.backgroundExecutor().execute(() -> {
@@ -296,7 +479,7 @@ public final class WallpaperRenderer {
             });
         }
 
-        FibVisuals.LOGGER.info("Stage-2 wallpaper slideshow ready: {} slides queued (external={})",
+        FibVisuals.LOGGER.info("Stage-2 wallpaper ready: locked on 1/{} (click/arrow to switch, external={})",
                 sources.size(), !externalFiles.isEmpty());
     }
 
@@ -316,6 +499,14 @@ public final class WallpaperRenderer {
                 loadedSlides.add(uploaded);
             }
         }
+    }
+
+    private static int computeExternalSignature(List<Path> files) {
+        int h = files.size();
+        for (Path p : files) {
+            h = 31 * h + p.getFileName().toString().hashCode();
+        }
+        return h;
     }
 
     private void ensureExternalDirReady(Path dir) {
@@ -478,44 +669,6 @@ public final class WallpaperRenderer {
         return nativeImg;
     }
 
-    private void renderSlideshow(GuiGraphics g, int width, int height, float t, FibThemeConfig theme, float overlayAlpha) {
-        int count = loadedSlides.size();
-        if (count == 1) {
-            float zoom = 1.0f + theme.getKenBurnsZoom() * (0.5f + 0.5f * (float) Math.sin(t * 0.14f));
-            float ox = -smoothMouseX * width * 0.010f;
-            float oy = -smoothMouseY * height * 0.008f;
-            drawCoverSubpixel(g, loadedSlides.get(0), width, height, zoom, ox, oy, overlayAlpha);
-            return;
-        }
-
-        float slideDur = theme.getSlideDurationSeconds();
-        float fadeDur = theme.getFadeDurationSeconds();
-        float zoomSpan = theme.getKenBurnsZoom();
-
-        int slot = ((int) Math.floor(t / slideDur)) % count;
-        int nextSlot = (slot + 1) % count;
-        float localTime = t % slideDur;
-        float progress = localTime / slideDur;
-
-        float panDir = (slot % 2 == 0) ? 1.0f : -1.0f;
-        float curZoom = 1.015f + zoomSpan * progress;
-        float curOx = (-smoothMouseX * width * 0.010f) + panDir * (progress - 0.5f) * (width * 0.012f);
-        float curOy = (-smoothMouseY * height * 0.008f) + (float) Math.sin(t * 0.12f) * (height * 0.004f);
-
-        drawCoverSubpixel(g, loadedSlides.get(slot), width, height, curZoom, curOx, curOy, overlayAlpha);
-
-        float fadeStart = slideDur - fadeDur;
-        if (localTime > fadeStart && fadeDur > 0.01f) {
-            float u = Math.max(0.0f, Math.min(1.0f, (localTime - fadeStart) / fadeDur));
-            float blend = u * u * (3.0f - 2.0f * u);
-            float nextPanDir = (nextSlot % 2 == 0) ? 1.0f : -1.0f;
-            float nextZoom = 1.015f + zoomSpan * (u * (fadeDur / slideDur));
-            float nextOx = (-smoothMouseX * width * 0.010f) + nextPanDir * (-0.5f) * (width * 0.012f);
-            float nextOy = (-smoothMouseY * height * 0.008f);
-            drawCoverSubpixel(g, loadedSlides.get(nextSlot), width, height, nextZoom, nextOx, nextOy, blend * overlayAlpha);
-        }
-    }
-
     private void drawCoverSubpixel(GuiGraphics g, LoadedSlide slide, int viewW, int viewH,
                                    float zoom, float offsetX, float offsetY, float alpha) {
         if (slide.width() <= 0 || slide.height() <= 0 || viewW <= 0 || viewH <= 0) {
@@ -641,6 +794,11 @@ public final class WallpaperRenderer {
             s.crimson = rnd.nextFloat() > 0.68f;
             spores[i] = s;
         }
+    }
+
+    private static float smoothstep(float u) {
+        float c = Mth.clamp(u, 0.0f, 1.0f);
+        return c * c * (3.0f - 2.0f * c);
     }
 
     public static int withAlpha(int argb, float alphaFactor) {

@@ -51,7 +51,7 @@ public final class ClientVisualHooks {
         @SubscribeEvent
         public static void onRegisterReloadListeners(RegisterClientReloadListenersEvent event) {
             event.registerReloadListener((ResourceManagerReloadListener) (ResourceManager rm) -> {
-                WallpaperRenderer.get().invalidateCache();
+                WallpaperRenderer.get().onResourceReload(Minecraft.getInstance());
                 FibThemeConfig.get().reload(rm);
                 MenuSceneRenderer.get().reload(rm);
             });
