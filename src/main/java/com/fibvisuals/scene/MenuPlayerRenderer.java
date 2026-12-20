@@ -57,9 +57,10 @@ import java.util.UUID;
  * - Hero-scaled direct TaCZ GunDisplayInstance + BedrockGunModel rendering on TitleScreen
  */
 public final class MenuPlayerRenderer {
+    private record SkinData(ResourceLocation location, boolean slim) {}
     private static volatile boolean skinPreloadRequested = false;
-    private static volatile ResourceLocation cachedSkinLocation;
-    private static volatile boolean cachedSlimModel = false;
+    private static volatile int skinPreloadAttempts = 0;
+    private static volatile SkinData cachedSkin;
 
     // Hero scale multiplier so TaCZ pistols read crisply in 3D menu close-up
     private static final float TACZ_HERO_GUN_SCALE = 1.48f;
@@ -184,7 +185,9 @@ public final class MenuPlayerRenderer {
     private int calmClickCounter = 0;
 
     private final Map<String, ItemStack> itemCache = new HashMap<>();
-    private final Map<String, Optional<DirectTaczModel>> directTaczCache = new HashMap<>();
+    private final Map<String, DirectTaczModel> directTaczCache = new HashMap<>();
+    private final Map<String, Long> taczNextRetryNanos = new HashMap<>();
+    private final Map<String, Integer> taczRetryCounts = new HashMap<>();
     private final Set<String> failedCustomItems = new HashSet<>();
     private boolean loggedTaczProbe = false;
 
@@ -194,13 +197,23 @@ public final class MenuPlayerRenderer {
         final ResourceLocation texture;
         final Object transformScale;
         final String displayId;
+        final Method setRenderHandMethod;
+        final Method gunItemTransformsApplyMethod;
+        final Method bedrockRenderMethod;
+        final int bedrockRenderOverload; // 7, 11, or 6
 
-        DirectTaczModel(ItemStack stack, Object gunModel, ResourceLocation texture, Object transformScale, String displayId) {
+        DirectTaczModel(ItemStack stack, Object gunModel, ResourceLocation texture, Object transformScale, String displayId,
+                        Method setRenderHandMethod, Method gunItemTransformsApplyMethod,
+                        Method bedrockRenderMethod, int bedrockRenderOverload) {
             this.stack = stack;
             this.gunModel = gunModel;
             this.texture = texture;
             this.transformScale = transformScale;
             this.displayId = displayId;
+            this.setRenderHandMethod = setRenderHandMethod;
+            this.gunItemTransformsApplyMethod = gunItemTransformsApplyMethod;
+            this.bedrockRenderMethod = bedrockRenderMethod;
+            this.bedrockRenderOverload = bedrockRenderOverload;
         }
     }
 
@@ -214,32 +227,36 @@ public final class MenuPlayerRenderer {
     private static void ensureSkinRequested(Minecraft mc) {
         if (mc == null) return;
         GameProfile profile = mc.getUser() != null ? mc.getUser().getGameProfile() : null;
-        if (cachedSkinLocation == null) {
+        if (cachedSkin == null) {
             UUID safeUuid = (profile != null && profile.getId() != null)
                     ? profile.getId()
                     : UUIDUtil.createOfflinePlayerUUID(profile != null && profile.getName() != null ? profile.getName() : "Player");
-            cachedSkinLocation = DefaultPlayerSkin.getDefaultSkin(safeUuid);
-            cachedSlimModel = "slim".equals(DefaultPlayerSkin.getSkinModelName(safeUuid));
+            cachedSkin = new SkinData(
+                    DefaultPlayerSkin.getDefaultSkin(safeUuid),
+                    "slim".equals(DefaultPlayerSkin.getSkinModelName(safeUuid))
+            );
         }
 
-        if (skinPreloadRequested) return;
+        if (skinPreloadRequested || skinPreloadAttempts >= 3) return;
         if (profile == null || profile.getId() == null || mc.getSkinManager() == null) {
             return;
         }
 
         skinPreloadRequested = true;
+        skinPreloadAttempts++;
         try {
             FibVisuals.LOGGER.info("Preloading local player skin for {} (uuid={})", profile.getName(), profile.getId());
             mc.getSkinManager().registerSkins(profile, (type, loc, tex) -> {
                 if (type == MinecraftProfileTexture.Type.SKIN && loc != null) {
-                    cachedSkinLocation = loc;
                     String modelMeta = tex != null ? tex.getMetadata("model") : null;
-                    cachedSlimModel = "slim".equals(modelMeta);
-                    FibVisuals.LOGGER.info("Local player skin ready for 3D menu: {} (slim={})", loc, cachedSlimModel);
+                    boolean slim = "slim".equals(modelMeta);
+                    cachedSkin = new SkinData(loc, slim);
+                    FibVisuals.LOGGER.info("Local player skin ready for 3D menu: {} (slim={})", loc, slim);
                 }
             }, true);
         } catch (Throwable t) {
-            FibVisuals.LOGGER.warn("Early player skin preload failed: {}", t.toString());
+            skinPreloadRequested = false;
+            FibVisuals.LOGGER.warn("Early player skin preload attempt {} failed: {}", skinPreloadAttempts, t.toString());
         }
     }
 
@@ -385,7 +402,14 @@ public final class MenuPlayerRenderer {
         }
     }
 
+    public void resetReaction() {
+        activeReaction = ClickReaction.NONE;
+        pokeStreak = 0;
+    }
+
     public void invalidateModels() {
+        taczNextRetryNanos.clear();
+        taczRetryCounts.clear();
         wideModel = null;
         slimPlayerModel = null;
         articulatedLegsRoot = null;
@@ -413,8 +437,9 @@ public final class MenuPlayerRenderer {
     ) {
         this.lastRenderTimeSec = timeSec;
         ensureSkinAndModels(mc);
-        ResourceLocation skin = cachedSkinLocation;
-        boolean slim = cachedSlimModel;
+        SkinData skinData = cachedSkin;
+        ResourceLocation skin = skinData.location();
+        boolean slim = skinData.slim();
         PlayerModel<AbstractClientPlayer> model = slim ? slimPlayerModel : wideModel;
         ArticulatedArmRig arms = slim ? slimArms : wideArms;
         if (model == null || skin == null || arms == null) return;
@@ -481,10 +506,24 @@ public final class MenuPlayerRenderer {
         boolean primaryFailed = failedCustomItems.contains(cacheKey);
 
         if (!primaryFailed && isTaczGunId(itemId)) {
-            Optional<DirectTaczModel> directOpt = directTaczCache.computeIfAbsent(cacheKey,
-                    k -> resolveDirectTaczModel(itemId, snbt));
-            if (directOpt.isPresent()) {
-                if (renderDirectTaczGun(directOpt.get(), arms, poseStack, bufferSource, arm, packedLight, cacheKey)) {
+            DirectTaczModel direct = directTaczCache.get(cacheKey);
+            if (direct == null) {
+                long nowNanos = System.nanoTime();
+                long nextRetry = taczNextRetryNanos.getOrDefault(cacheKey, 0L);
+                int retries = taczRetryCounts.getOrDefault(cacheKey, 0);
+                if (retries < 10 && nowNanos >= nextRetry) {
+                    Optional<DirectTaczModel> resolved = resolveDirectTaczModel(itemId, snbt);
+                    if (resolved.isPresent()) {
+                        direct = resolved.get();
+                        directTaczCache.put(cacheKey, direct);
+                    } else {
+                        taczRetryCounts.put(cacheKey, retries + 1);
+                        taczNextRetryNanos.put(cacheKey, nowNanos + 2_000_000_000L);
+                    }
+                }
+            }
+            if (direct != null) {
+                if (renderDirectTaczGun(direct, arms, poseStack, bufferSource, arm, packedLight, cacheKey)) {
                     return;
                 }
                 primaryFailed = true;
@@ -662,7 +701,54 @@ public final class MenuPlayerRenderer {
             }
 
             ItemStack stack = buildTaczStack(gunItem, parsedTag, gunId, displayId);
-            return new DirectTaczModel(stack, gunModel, texture, transformScale, displayId);
+            Method setRenderHand = null;
+            try {
+                setRenderHand = gunModel.getClass().getMethod("setRenderHand", boolean.class);
+            } catch (Throwable ignored) {
+            }
+            Method applyTransform = null;
+            try {
+                Class<?> transformsCls = Class.forName("com.tacz.guns.client.renderer.item.GunItemTransforms");
+                for (Method m : transformsCls.getMethods()) {
+                    if ("apply".equals(m.getName()) && m.getParameterCount() == 4) {
+                        applyTransform = m;
+                        break;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            Method renderMethod = null;
+            int overload = 0;
+            Class<?> modelCls = gunModel.getClass();
+            try {
+                renderMethod = modelCls.getMethod("render",
+                        PoseStack.class, ItemStack.class, ItemDisplayContext.class,
+                        RenderType.class, int.class, int.class, MultiBufferSource.class);
+                overload = 7;
+            } catch (NoSuchMethodException ignored) {
+            }
+            if (renderMethod == null) {
+                try {
+                    renderMethod = modelCls.getMethod("render",
+                            PoseStack.class, ItemStack.class, ItemDisplayContext.class,
+                            RenderType.class, int.class, int.class,
+                            float.class, float.class, float.class, float.class, MultiBufferSource.class);
+                    overload = 11;
+                } catch (NoSuchMethodException ignored) {
+                }
+            }
+            if (renderMethod == null) {
+                try {
+                    renderMethod = modelCls.getMethod("render",
+                            PoseStack.class, ItemStack.class, ItemDisplayContext.class,
+                            RenderType.class, int.class, int.class);
+                    overload = 6;
+                } catch (NoSuchMethodException ignored) {
+                }
+            }
+            if (renderMethod == null) return null;
+            return new DirectTaczModel(stack, gunModel, texture, transformScale, displayId,
+                    setRenderHand, applyTransform, renderMethod, overload);
         } catch (Throwable t) {
             return null;
         }
@@ -698,23 +784,20 @@ public final class MenuPlayerRenderer {
             poseStack.translate((isLeft ? -1 : 1) / 16.0f, 0.145f, -0.65f);
             poseStack.translate(-0.5f, -0.5f, -0.5f);
 
-            try {
-                Method setRenderHand = direct.gunModel.getClass().getMethod("setRenderHand", boolean.class);
-                setRenderHand.invoke(direct.gunModel, false);
-            } catch (Throwable ignored) {
+            if (direct.setRenderHandMethod != null) {
+                try {
+                    direct.setRenderHandMethod.invoke(direct.gunModel, false);
+                } catch (Throwable ignored) {
+                }
             }
 
             boolean appliedTransform = false;
-            try {
-                Class<?> transformsCls = Class.forName("com.tacz.guns.client.renderer.item.GunItemTransforms");
-                for (Method m : transformsCls.getMethods()) {
-                    if ("apply".equals(m.getName()) && m.getParameterCount() == 4) {
-                        m.invoke(null, ctx, direct.transformScale, direct.gunModel, poseStack);
-                        appliedTransform = true;
-                        break;
-                    }
+            if (direct.gunItemTransformsApplyMethod != null) {
+                try {
+                    direct.gunItemTransformsApplyMethod.invoke(null, ctx, direct.transformScale, direct.gunModel, poseStack);
+                    appliedTransform = true;
+                } catch (Throwable ignored) {
                 }
-            } catch (Throwable ignored) {
             }
             if (!appliedTransform) {
                 poseStack.translate(0.5, 2.0, 0.5);
@@ -726,7 +809,7 @@ public final class MenuPlayerRenderer {
             poseStack.translate(0.0f, -1.5f, 0.0f);
 
             RenderType renderType = RenderType.entityCutout(direct.texture);
-            if (!invokeBedrockGunRender(direct.gunModel, poseStack, direct.stack, ctx, renderType, packedLight, bufferSource)) {
+            if (!invokeCachedBedrockGunRender(direct, poseStack, ctx, renderType, packedLight, bufferSource)) {
                 failedCustomItems.add(cacheKey);
                 return false;
             }
@@ -740,43 +823,34 @@ public final class MenuPlayerRenderer {
         }
     }
 
-    private static boolean invokeBedrockGunRender(
-            Object gunModel,
+    private static boolean invokeCachedBedrockGunRender(
+            DirectTaczModel direct,
             PoseStack poseStack,
-            ItemStack stack,
             ItemDisplayContext ctx,
             RenderType renderType,
             int packedLight,
             MultiBufferSource bufferSource
     ) throws Exception {
-        Class<?> cls = gunModel.getClass();
-        try {
-            Method m7 = cls.getMethod("render",
-                    PoseStack.class, ItemStack.class, ItemDisplayContext.class,
-                    RenderType.class, int.class, int.class, MultiBufferSource.class);
-            m7.invoke(gunModel, poseStack, stack, ctx, renderType, packedLight, OverlayTexture.NO_OVERLAY, bufferSource);
-            return true;
-        } catch (NoSuchMethodException ignored) {
-        }
-        try {
-            Method m11 = cls.getMethod("render",
-                    PoseStack.class, ItemStack.class, ItemDisplayContext.class,
-                    RenderType.class, int.class, int.class,
-                    float.class, float.class, float.class, float.class, MultiBufferSource.class);
-            m11.invoke(gunModel, poseStack, stack, ctx, renderType, packedLight, OverlayTexture.NO_OVERLAY,
-                    1.0f, 1.0f, 1.0f, 1.0f, bufferSource);
-            return true;
-        } catch (NoSuchMethodException ignored) {
-        }
-        try {
-            Method m6 = cls.getMethod("render",
-                    PoseStack.class, ItemStack.class, ItemDisplayContext.class,
-                    RenderType.class, int.class, int.class);
-            m6.invoke(gunModel, poseStack, stack, ctx, renderType, packedLight, OverlayTexture.NO_OVERLAY);
-            return true;
-        } catch (NoSuchMethodException ignored) {
-        }
-        return false;
+        if (direct.bedrockRenderMethod == null) return false;
+        return switch (direct.bedrockRenderOverload) {
+            case 7 -> {
+                direct.bedrockRenderMethod.invoke(direct.gunModel, poseStack, direct.stack, ctx,
+                        renderType, packedLight, OverlayTexture.NO_OVERLAY, bufferSource);
+                yield true;
+            }
+            case 11 -> {
+                direct.bedrockRenderMethod.invoke(direct.gunModel, poseStack, direct.stack, ctx,
+                        renderType, packedLight, OverlayTexture.NO_OVERLAY,
+                        1.0f, 1.0f, 1.0f, 1.0f, bufferSource);
+                yield true;
+            }
+            case 6 -> {
+                direct.bedrockRenderMethod.invoke(direct.gunModel, poseStack, direct.stack, ctx,
+                        renderType, packedLight, OverlayTexture.NO_OVERLAY);
+                yield true;
+            }
+            default -> false;
+        };
     }
 
     private ItemStack resolveItemStack(String itemId, String snbt) {
@@ -980,7 +1054,7 @@ public final class MenuPlayerRenderer {
             articulatedLegsRoot.setRotation(0.0f, m.body.yRot * 0.78f, 0.0f);
         }
         arms.root.setPos(0.0f, m.body.y, 0.0f);
-        arms.root.setRotation(0.0f, m.body.yRot, m.body.zRot);
+        arms.root.setRotation(m.body.xRot, m.body.yRot, m.body.zRot);
     }
 
     private void applyClickReactionOverlay(

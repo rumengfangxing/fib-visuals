@@ -14,7 +14,6 @@ import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -23,6 +22,8 @@ import java.util.Optional;
  * Data-driven theme and DLC extension registry loaded from:
  * - assets/fibvisuals/fib_visuals/theme.json (base theme)
  * - assets/<dlc_namespace>/fib_visuals/extension.json (future DLC extensions)
+ *
+ * Uses volatile immutable list snapshots so concurrent renders never hit ConcurrentModificationException on F3+T reload.
  */
 public final class FibThemeConfig {
     private static final ResourceLocation THEME_PATH = ResourceLocation.fromNamespaceAndPath(FibVisuals.MOD_ID, "fib_visuals/theme.json");
@@ -32,81 +33,82 @@ public final class FibThemeConfig {
     public record NoticeEntry(String tag, String title, String body) {}
     public record DlcBadge(String namespace, String name, String version, int accentRgb) {}
 
-    private boolean loaded = false;
-    private boolean enableCustomTitleScreen = true;
-    private boolean enableCustomLoadingOverlay = true;
-    private boolean enableCustomDirtBackground = true;
-    private boolean enable3dMenuScene = true;
+    private volatile boolean loaded = false;
+    private volatile boolean enableCustomTitleScreen = true;
+    private volatile boolean enableCustomLoadingOverlay = true;
+    private volatile boolean enableCustomDirtBackground = true;
+    private volatile boolean enable3dMenuScene = true;
 
-    private String brandTitle = "FUNGAL INFECTION";
-    private String brandSubtitle = "BLASPHEMY  //  PRE-RELEASE";
-    private int accentColor = 0xFFFF1F1F;
-    private int backgroundColor = 0xFF0D0A0C;
+    private volatile String brandTitle = "FUNGAL INFECTION";
+    private volatile String brandSubtitle = "BLASPHEMY  //  PRE-RELEASE";
+    private volatile int accentColor = 0xFFFF1F1F;
+    private volatile int backgroundColor = 0xFF0D0A0C;
 
-    private String wallpaperMode = "slideshow";
-    private final List<WallpaperLayer> layers = new ArrayList<>();
-    private final List<ResourceLocation> slides = new ArrayList<>();
-    private float slideDurationSeconds = 8.5f;
-    private float fadeDurationSeconds = 1.6f;
-    private float kenBurnsZoom = 0.045f;
-    private boolean shuffleSlides = true;
-    private String sequencePrefix = "fibvisuals:textures/gui/wallpaper_seq/frame_";
-    private int sequenceFrameCount = 0;
-    private int sequenceFps = 12;
-    private int sporeCount = 36;
-    private float grainStrength = 0.08f;
-    private float scanlineAlpha = 0.04f;
+    private volatile String wallpaperMode = "slideshow";
+    private volatile List<WallpaperLayer> layers = List.of();
+    private volatile List<ResourceLocation> slides = defaultSlides();
+    private volatile float slideDurationSeconds = 8.5f;
+    private volatile float fadeDurationSeconds = 1.6f;
+    private volatile float kenBurnsZoom = 0.045f;
+    private volatile boolean shuffleSlides = true;
+    private volatile String sequencePrefix = "fibvisuals:textures/gui/wallpaper_seq/frame_";
+    private volatile int sequenceFrameCount = 0;
+    private volatile int sequenceFps = 12;
+    private volatile int sporeCount = 36;
+    private volatile float grainStrength = 0.08f;
+    private volatile float scanlineAlpha = 0.04f;
 
-    private final List<NoticeEntry> notices = new ArrayList<>();
-    private final List<String> loadingTips = new ArrayList<>();
-    private final List<DlcBadge> dlcBadges = new ArrayList<>();
+    private volatile List<NoticeEntry> notices = List.of(
+            new NoticeEntry("PRE-RELEASE", "隔离区终端已上线", "本版本为《菌染亵渎》预发布切片。")
+    );
+    private volatile List<String> loadingTips = List.of(
+            "档案 01：隔离协议失效后，旧世界军工义体与禁忌巫术成为仅存的两条防线。"
+    );
+    private volatile List<DlcBadge> dlcBadges = List.of();
 
-    private FibThemeConfig() {
-        populateDefaultSlides();
-        loadingTips.add("档案 01：隔离协议失效后，旧世界军工义体与禁忌巫术成为仅存的两条防线。");
-        notices.add(new NoticeEntry("PRE-RELEASE", "隔离区终端已上线", "本版本为《菌染亵渎》预发布切片。"));
-    }
+    private FibThemeConfig() {}
 
-    private void populateDefaultSlides() {
-        slides.clear();
+    private static List<ResourceLocation> defaultSlides() {
+        List<ResourceLocation> defaults = new ArrayList<>(5);
         for (int i = 1; i <= 5; i++) {
-            slides.add(ResourceLocation.fromNamespaceAndPath(
+            defaults.add(ResourceLocation.fromNamespaceAndPath(
                     FibVisuals.MOD_ID,
                     String.format("textures/gui/wallpaper/loading_%02d.jpg", i)
             ));
         }
+        return List.copyOf(defaults);
     }
 
     public static FibThemeConfig get() {
         return INSTANCE;
     }
 
-    public synchronized void ensureLoaded(Minecraft mc) {
+    public void ensureLoaded(Minecraft mc) {
         if (!loaded && mc != null && mc.getResourceManager() != null) {
             reload(mc.getResourceManager());
         }
     }
 
     public synchronized void reload(ResourceManager rm) {
-        loaded = true;
-        layers.clear();
-        slides.clear();
-        notices.clear();
-        loadingTips.clear();
-        dlcBadges.clear();
+        List<WallpaperLayer> nextLayers = new ArrayList<>();
+        List<ResourceLocation> nextSlides = new ArrayList<>();
+        List<NoticeEntry> nextNotices = new ArrayList<>();
+        List<String> nextTips = new ArrayList<>();
+        List<DlcBadge> nextBadges = new ArrayList<>();
 
         Optional<Resource> baseRes = rm.getResource(THEME_PATH);
         if (baseRes.isPresent()) {
+            loaded = true;
             try (BufferedReader reader = new BufferedReader(new InputStreamReader(baseRes.get().open(), StandardCharsets.UTF_8))) {
                 JsonObject root = JsonParser.parseReader(reader).getAsJsonObject();
-                applyBaseTheme(root);
+                applyBaseTheme(root, nextLayers, nextSlides, nextNotices, nextTips);
             } catch (Exception e) {
                 FibVisuals.LOGGER.warn("Failed to parse base theme.json: {}", e.toString());
             }
         }
 
-        if (slides.isEmpty()) {
-            populateDefaultSlides();
+        if (nextSlides.isEmpty()) {
+            nextSlides.addAll(defaultSlides());
         }
 
         // Discover DLC extensions across all loaded resource namespaces
@@ -115,20 +117,33 @@ public final class FibThemeConfig {
             ResourceLocation loc = entry.getKey();
             try (BufferedReader reader = new BufferedReader(new InputStreamReader(entry.getValue().open(), StandardCharsets.UTF_8))) {
                 JsonObject ext = JsonParser.parseReader(reader).getAsJsonObject();
-                applyDlcExtension(loc.getNamespace(), ext);
+                applyDlcExtension(loc.getNamespace(), ext, nextLayers, nextSlides, nextNotices, nextTips, nextBadges);
             } catch (Exception e) {
                 FibVisuals.LOGGER.warn("Failed to parse DLC extension {}: {}", loc, e.toString());
             }
         }
 
-        if (loadingTips.isEmpty()) {
-            loadingTips.add("正在同步隔离区档案...");
+        if (nextTips.isEmpty()) {
+            nextTips.add("正在同步隔离区档案...");
         }
+
+        this.layers = List.copyOf(nextLayers);
+        this.slides = List.copyOf(nextSlides);
+        this.notices = List.copyOf(nextNotices);
+        this.loadingTips = List.copyOf(nextTips);
+        this.dlcBadges = List.copyOf(nextBadges);
+
         FibVisuals.LOGGER.info("Loaded fibvisuals theme: mode={}, {} slides, {} layers, {} notices, {} tips, {} DLC extensions",
                 wallpaperMode, slides.size(), layers.size(), notices.size(), loadingTips.size(), dlcBadges.size());
     }
 
-    private void applyBaseTheme(JsonObject root) {
+    private void applyBaseTheme(
+            JsonObject root,
+            List<WallpaperLayer> nextLayers,
+            List<ResourceLocation> nextSlides,
+            List<NoticeEntry> nextNotices,
+            List<String> nextTips
+    ) {
         enableCustomTitleScreen = getBool(root, "enable_custom_title_screen", true);
         enableCustomLoadingOverlay = getBool(root, "enable_custom_loading_overlay", true);
         enableCustomDirtBackground = getBool(root, "enable_custom_dirt_background", true);
@@ -156,7 +171,7 @@ public final class FibThemeConfig {
                         if (el.isJsonPrimitive()) {
                             ResourceLocation rl = ResourceLocation.tryParse(el.getAsString().trim());
                             if (rl != null) {
-                                slides.add(rl);
+                                nextSlides.add(rl);
                             }
                         }
                     }
@@ -171,7 +186,7 @@ public final class FibThemeConfig {
                     if (!tex.isEmpty()) {
                         ResourceLocation rl = ResourceLocation.tryParse(tex);
                         if (rl != null) {
-                            layers.add(new WallpaperLayer(rl, getFloat(l, "parallax", 0.02f), getFloat(l, "alpha", 1.0f)));
+                            nextLayers.add(new WallpaperLayer(rl, getFloat(l, "parallax", 0.02f), getFloat(l, "alpha", 1.0f)));
                         }
                     }
                 }
@@ -184,48 +199,56 @@ public final class FibThemeConfig {
             }
         }
 
-        appendNotices(root);
-        appendTips(root);
+        appendNotices(root, nextNotices);
+        appendTips(root, nextTips);
     }
 
-    private void applyDlcExtension(String namespace, JsonObject ext) {
+    private void applyDlcExtension(
+            String namespace,
+            JsonObject ext,
+            List<WallpaperLayer> nextLayers,
+            List<ResourceLocation> nextSlides,
+            List<NoticeEntry> nextNotices,
+            List<String> nextTips,
+            List<DlcBadge> nextBadges
+    ) {
         String name = getStr(ext, "display_name", namespace.toUpperCase());
         String version = getStr(ext, "version", "1.0");
         int badgeColor = parseHexColor(getStr(ext, "accent_color", "#FF1F1F"), accentColor);
-        dlcBadges.add(new DlcBadge(namespace, name, version, badgeColor));
+        nextBadges.add(new DlcBadge(namespace, name, version, badgeColor));
 
         if (ext.has("override_wallpaper_slides") && ext.get("override_wallpaper_slides").isJsonArray()) {
-            slides.clear();
+            nextSlides.clear();
             for (JsonElement el : ext.getAsJsonArray("override_wallpaper_slides")) {
                 if (el.isJsonPrimitive()) {
                     ResourceLocation rl = ResourceLocation.tryParse(el.getAsString().trim());
                     if (rl != null) {
-                        slides.add(rl);
+                        nextSlides.add(rl);
                     }
                 }
             }
         }
         if (ext.has("override_wallpaper_layers") && ext.get("override_wallpaper_layers").isJsonArray()) {
-            layers.clear();
+            nextLayers.clear();
             for (JsonElement el : ext.getAsJsonArray("override_wallpaper_layers")) {
                 if (!el.isJsonObject()) continue;
                 JsonObject l = el.getAsJsonObject();
                 ResourceLocation rl = ResourceLocation.tryParse(getStr(l, "texture", ""));
                 if (rl != null) {
-                    layers.add(new WallpaperLayer(rl, getFloat(l, "parallax", 0.02f), getFloat(l, "alpha", 1.0f)));
+                    nextLayers.add(new WallpaperLayer(rl, getFloat(l, "parallax", 0.02f), getFloat(l, "alpha", 1.0f)));
                 }
             }
         }
-        appendNotices(ext);
-        appendTips(ext);
+        appendNotices(ext, nextNotices);
+        appendTips(ext, nextTips);
     }
 
-    private void appendNotices(JsonObject obj) {
+    private void appendNotices(JsonObject obj, List<NoticeEntry> out) {
         if (!obj.has("notices") || !obj.get("notices").isJsonArray()) return;
         for (JsonElement el : obj.getAsJsonArray("notices")) {
             if (!el.isJsonObject()) continue;
             JsonObject n = el.getAsJsonObject();
-            notices.add(new NoticeEntry(
+            out.add(new NoticeEntry(
                     getStr(n, "tag", "INFO"),
                     getStr(n, "title", ""),
                     getStr(n, "body", "")
@@ -233,14 +256,14 @@ public final class FibThemeConfig {
         }
     }
 
-    private void appendTips(JsonObject obj) {
+    private void appendTips(JsonObject obj, List<String> out) {
         if (!obj.has("loading_tips") || !obj.get("loading_tips").isJsonArray()) return;
         JsonArray arr = obj.getAsJsonArray("loading_tips");
         for (JsonElement el : arr) {
             if (el.isJsonPrimitive()) {
                 String tip = el.getAsString().trim();
                 if (!tip.isEmpty()) {
-                    loadingTips.add(tip);
+                    out.add(tip);
                 }
             }
         }
@@ -284,8 +307,8 @@ public final class FibThemeConfig {
     public int getAccentColor() { return accentColor; }
     public int getBackgroundColor() { return backgroundColor; }
     public String getWallpaperMode() { return wallpaperMode; }
-    public List<WallpaperLayer> getLayers() { return Collections.unmodifiableList(layers); }
-    public List<ResourceLocation> getSlides() { return Collections.unmodifiableList(slides); }
+    public List<WallpaperLayer> getLayers() { return layers; }
+    public List<ResourceLocation> getSlides() { return slides; }
     public float getSlideDurationSeconds() { return slideDurationSeconds; }
     public float getFadeDurationSeconds() { return fadeDurationSeconds; }
     public float getKenBurnsZoom() { return kenBurnsZoom; }
@@ -296,7 +319,7 @@ public final class FibThemeConfig {
     public int getSporeCount() { return sporeCount; }
     public float getGrainStrength() { return grainStrength; }
     public float getScanlineAlpha() { return scanlineAlpha; }
-    public List<NoticeEntry> getNotices() { return Collections.unmodifiableList(notices); }
-    public List<String> getLoadingTips() { return Collections.unmodifiableList(loadingTips); }
-    public List<DlcBadge> getDlcBadges() { return Collections.unmodifiableList(dlcBadges); }
+    public List<NoticeEntry> getNotices() { return notices; }
+    public List<String> getLoadingTips() { return loadingTips; }
+    public List<DlcBadge> getDlcBadges() { return dlcBadges; }
 }

@@ -3,59 +3,78 @@ package com.fibvisuals.theme;
 import com.fibvisuals.FibVisuals;
 import com.mojang.blaze3d.platform.NativeImage;
 import com.mojang.blaze3d.systems.RenderSystem;
+import com.mojang.blaze3d.vertex.BufferBuilder;
+import com.mojang.blaze3d.vertex.DefaultVertexFormat;
+import com.mojang.blaze3d.vertex.Tesselator;
+import com.mojang.blaze3d.vertex.VertexFormat;
+import net.minecraft.Util;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphics;
+import net.minecraft.client.renderer.GameRenderer;
 import net.minecraft.client.renderer.texture.DynamicTexture;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.packs.resources.Resource;
 import net.minecraft.server.packs.resources.ResourceManager;
+import org.joml.Matrix4f;
 
 import javax.annotation.Nullable;
 import javax.imageio.ImageIO;
 import java.awt.image.BufferedImage;
+import java.awt.image.DataBufferByte;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Queue;
 import java.util.Random;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
 /**
  * Shared continuous-time dynamic wallpaper renderer used by:
  * Stage 2 (FibLoadingOverlay), Dirt-Screen replacement, and Stage 3 (FibTitleScreen fallback).
  *
- * Supports frame-1 direct DynamicTexture loading (both PNG and JPEG) from:
- * 1. External hot-drop directory: config/fibvisuals/wallpapers/
- * 2. Bundled jar classpath (/assets/fibvisuals/textures/gui/wallpaper/loading_01..05.jpg)
- *    with ResourceManager fallback for resource-pack overrides.
- * Renders with true aspect-ratio object-fit: cover, sub-pixel Ken Burns slow zoom,
- * and smoothstep crossfade transitions.
+ * Performance & lifecycle design:
+ * - Frame-1 fast decode of slide 0 via DataBufferByte BGR->ABGR fast-path; remaining slides decode
+ *   asynchronously on Util.backgroundExecutor() and upload at most 1 texture per frame (zero hitch).
+ * - Priority 1: external hot-drop folder config/fibvisuals/wallpapers/ (auto-created with README.txt).
+ * - Priority 2: bundled jar classpath / ResourceManager slides (loading_01..05.jpg).
+ * - Full releaseTextures(mc) hook called on world join (LoggingIn) so in-game VRAM overhead is ~0 MiB.
+ * - Single-draw-call batched BufferBuilder CRT scanlines and sub-pixel object-fit: cover Ken Burns zoom.
  */
 public final class WallpaperRenderer {
     private static final WallpaperRenderer INSTANCE = new WallpaperRenderer();
 
     private final long startNanos = System.nanoTime();
-    private final Map<ResourceLocation, Boolean> textureExistsCache = new HashMap<>();
+    private final Map<ResourceLocation, Boolean> textureExistsCache = new ConcurrentHashMap<>();
     private final List<LoadedSlide> loadedSlides = new ArrayList<>();
+    private final Queue<DecodedSlide> pendingUploads = new ConcurrentLinkedQueue<>();
+    private final AtomicInteger loadGeneration = new AtomicInteger(0);
 
     private boolean slidesInitialized = false;
     private volatile boolean slidesDirty = false;
-    private int slideStartOffset = 0;
+    private boolean externalDirInitialized = false;
 
     private Spore[] spores = new Spore[0];
     private float smoothMouseX = 0.0f;
     private float smoothMouseY = 0.0f;
 
     private record LoadedSlide(ResourceLocation textureId, int width, int height) {}
+
+    private record DecodedSlide(int generation, String texPrefix, String label, NativeImage image) {}
+
+    private record SlideSource(@Nullable Path externalPath, @Nullable ResourceLocation resourceLoc, String label) {}
 
     private static final class Spore {
         float x, y;
@@ -76,6 +95,47 @@ public final class WallpaperRenderer {
     public void invalidateCache() {
         textureExistsCache.clear();
         slidesDirty = true;
+    }
+
+    /**
+     * Releases all DynamicTexture VRAM & off-heap NativeImage buffers safely on the Render thread.
+     * Invoked when entering a world so loading wallpapers retain 0 MiB during gameplay.
+     */
+    public void releaseTextures(Minecraft mc) {
+        if (mc == null) {
+            return;
+        }
+        int nextGen = loadGeneration.incrementAndGet();
+        Runnable task = () -> {
+            drainPendingUploads();
+            if (!loadedSlides.isEmpty()) {
+                for (LoadedSlide old : loadedSlides) {
+                    try {
+                        mc.getTextureManager().release(old.textureId());
+                    } catch (Throwable ignored) {
+                    }
+                }
+                loadedSlides.clear();
+                FibVisuals.LOGGER.debug("Released stage-2 wallpaper textures (gen={})", nextGen);
+            }
+            slidesInitialized = false;
+            slidesDirty = false;
+        };
+        if (RenderSystem.isOnRenderThread()) {
+            task.run();
+        } else {
+            RenderSystem.recordRenderCall(task::run);
+        }
+    }
+
+    private void drainPendingUploads() {
+        DecodedSlide pending;
+        while ((pending = pendingUploads.poll()) != null) {
+            try {
+                pending.image().close();
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     public float elapsedSeconds() {
@@ -106,6 +166,7 @@ public final class WallpaperRenderer {
         String mode = theme.getWallpaperMode();
         if ("slideshow".equalsIgnoreCase(mode)) {
             ensureSlidesLoaded(mc, theme);
+            uploadOnePendingSlide(mc);
             if (!loadedSlides.isEmpty()) {
                 renderSlideshow(g, width, height, t, theme, overlayAlpha);
                 drewTexture = true;
@@ -129,9 +190,9 @@ public final class WallpaperRenderer {
                     drewTexture = true;
                 }
             }
-            // Fallback to bundled slideshow if parallax layers do not exist
             if (!drewTexture) {
                 ensureSlidesLoaded(mc, theme);
+                uploadOnePendingSlide(mc);
                 if (!loadedSlides.isEmpty()) {
                     renderSlideshow(g, width, height, t, theme, overlayAlpha);
                     drewTexture = true;
@@ -151,13 +212,10 @@ public final class WallpaperRenderer {
         // 4. Floating fungal spores / film dust particles
         renderSpores(g, width, height, t, theme.getAccentColor(), overlayAlpha);
 
-        // 5. Subtle horizontal CRT/terminal scanlines
+        // 5. Batched single-draw-call horizontal CRT/terminal scanlines
         float scanA = theme.getScanlineAlpha() * overlayAlpha;
         if (scanA > 0.005f) {
-            int scanColor = withAlpha(0xFF000000, scanA);
-            for (int y = 0; y < height; y += 3) {
-                g.fill(0, y, width, y + 1, scanColor);
-            }
+            renderScanlinesBatched(g, width, height, scanA);
         }
 
         // 6. Framing vignette bars
@@ -172,8 +230,9 @@ public final class WallpaperRenderer {
         }
         slidesDirty = false;
         slidesInitialized = true;
+        int gen = loadGeneration.incrementAndGet();
 
-        // Release previously registered DynamicTextures safely on the Render thread
+        drainPendingUploads();
         for (LoadedSlide old : loadedSlides) {
             try {
                 mc.getTextureManager().release(old.textureId());
@@ -184,37 +243,99 @@ public final class WallpaperRenderer {
 
         // Priority 1: External hot-drop directory config/fibvisuals/wallpapers/
         Path externalDir = mc.gameDirectory.toPath().resolve("config").resolve("fibvisuals").resolve("wallpapers");
+        ensureExternalDirReady(externalDir);
         List<Path> externalFiles = listExternalWallpapers(externalDir);
-        int idx = 0;
-        for (Path p : externalFiles) {
-            LoadedSlide slide = loadSlideFromPath(mc, p, idx);
-            if (slide != null) {
-                loadedSlides.add(slide);
-                idx++;
+
+        List<SlideSource> sources = new ArrayList<>();
+        if (!externalFiles.isEmpty()) {
+            for (Path p : externalFiles) {
+                sources.add(new SlideSource(p, null, p.getFileName().toString()));
+            }
+        } else {
+            for (ResourceLocation rl : theme.getSlides()) {
+                sources.add(new SlideSource(null, rl, rl.toString()));
             }
         }
 
-        // Priority 2: Bundled jar classpath / ResourceManager slides from theme.json
-        if (loadedSlides.isEmpty()) {
-            List<ResourceLocation> configured = theme.getSlides();
-            for (ResourceLocation rl : configured) {
-                LoadedSlide slide = loadSlideFromResource(mc, rl, idx);
-                if (slide != null) {
-                    loadedSlides.add(slide);
-                    idx++;
+        if (sources.isEmpty()) {
+            return;
+        }
+
+        if (theme.isShuffleSlides() && sources.size() > 1) {
+            Collections.shuffle(sources, new Random());
+        }
+
+        // Decode & upload ONLY slide 0 synchronously for instant Frame-1 display
+        SlideSource first = sources.get(0);
+        NativeImage firstImg = decodeSource(mc, first);
+        if (firstImg != null) {
+            LoadedSlide uploaded = uploadNativeImage(mc, firstImg, "fibvisuals_wp_" + gen + "_0", first.label());
+            if (uploaded != null) {
+                loadedSlides.add(uploaded);
+            }
+        }
+
+        // Decode remaining slides asynchronously off the Render thread to eliminate Frame-1 hitching
+        if (sources.size() > 1) {
+            List<SlideSource> rest = List.copyOf(sources.subList(1, sources.size()));
+            Util.backgroundExecutor().execute(() -> {
+                for (int i = 0; i < rest.size(); i++) {
+                    if (loadGeneration.get() != gen) {
+                        return;
+                    }
+                    SlideSource src = rest.get(i);
+                    NativeImage img = decodeSource(mc, src);
+                    if (img != null) {
+                        if (loadGeneration.get() != gen) {
+                            img.close();
+                            return;
+                        }
+                        pendingUploads.add(new DecodedSlide(gen, "fibvisuals_wp_" + gen + "_" + (i + 1), src.label(), img));
+                    }
                 }
-            }
+            });
         }
 
-        if (!loadedSlides.isEmpty()) {
-            if (theme.isShuffleSlides() && loadedSlides.size() > 1) {
-                Collections.shuffle(loadedSlides, new Random());
-                slideStartOffset = 0;
-            } else {
-                slideStartOffset = 0;
+        FibVisuals.LOGGER.info("Stage-2 wallpaper slideshow ready: {} slides queued (external={})",
+                sources.size(), !externalFiles.isEmpty());
+    }
+
+    private void uploadOnePendingSlide(Minecraft mc) {
+        int curGen = loadGeneration.get();
+        DecodedSlide next = pendingUploads.poll();
+        while (next != null && next.generation() != curGen) {
+            try {
+                next.image().close();
+            } catch (Throwable ignored) {
             }
-            FibVisuals.LOGGER.info("Loaded {} stage-2 wallpaper slides (external={})",
-                    loadedSlides.size(), !externalFiles.isEmpty());
+            next = pendingUploads.poll();
+        }
+        if (next != null) {
+            LoadedSlide uploaded = uploadNativeImage(mc, next.image(), next.texPrefix(), next.label());
+            if (uploaded != null) {
+                loadedSlides.add(uploaded);
+            }
+        }
+    }
+
+    private void ensureExternalDirReady(Path dir) {
+        if (externalDirInitialized) {
+            return;
+        }
+        externalDirInitialized = true;
+        try {
+            if (!Files.exists(dir)) {
+                Files.createDirectories(dir);
+            }
+            Path readme = dir.resolve("README.txt");
+            if (!Files.exists(readme)) {
+                String text = "Fungal Infection : Blasphemy — Custom Loading Wallpapers\n"
+                        + "Drop any .png, .jpg, or .jpeg images (16:9 recommended) into this folder.\n"
+                        + "Images here override the 5 built-in wallpapers automatically (press F3+T in-game to hot-reload).\n";
+                Files.writeString(readme, text, StandardCharsets.UTF_8);
+            }
+            FibVisuals.LOGGER.info("Custom wallpaper hot-drop folder: {}", dir.toAbsolutePath());
+        } catch (Throwable ignored) {
         }
     }
 
@@ -238,62 +359,68 @@ public final class WallpaperRenderer {
     }
 
     @Nullable
-    private LoadedSlide loadSlideFromPath(Minecraft mc, Path file, int idx) {
+    private NativeImage decodeSource(Minecraft mc, SlideSource src) {
         try {
-            byte[] bytes = Files.readAllBytes(file);
-            boolean isPng = file.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".png");
-            return registerSlideBytes(mc, bytes, isPng, "fibvisuals_ext_wp_" + idx, file.getFileName().toString());
-        } catch (Exception e) {
-            FibVisuals.LOGGER.warn("Failed to load external wallpaper {}: {}", file, e.toString());
-            return null;
-        }
-    }
+            if (src.externalPath() != null) {
+                byte[] bytes = Files.readAllBytes(src.externalPath());
+                boolean isPng = src.label().toLowerCase(Locale.ROOT).endsWith(".png");
+                return decodeToNativeImage(bytes, isPng);
+            }
+            ResourceLocation loc = src.resourceLoc();
+            if (loc == null) {
+                return null;
+            }
+            boolean isPng = loc.getPath().toLowerCase(Locale.ROOT).endsWith(".png");
 
-    @Nullable
-    private LoadedSlide loadSlideFromResource(Minecraft mc, ResourceLocation loc, int idx) {
-        boolean isPng = loc.getPath().toLowerCase(Locale.ROOT).endsWith(".png");
-
-        // Try ResourceManager first if already populated (allows resource pack overrides)
-        try {
-            ResourceManager rm = mc.getResourceManager();
-            if (rm != null) {
-                Optional<Resource> res = rm.getResource(loc);
-                if (res.isPresent()) {
-                    try (InputStream in = res.get().open()) {
-                        return registerSlideBytes(mc, in.readAllBytes(), isPng, "fibvisuals_wp_" + idx, loc.toString());
+            // Try ResourceManager first (allows resource pack overrides)
+            try {
+                ResourceManager rm = mc.getResourceManager();
+                if (rm != null) {
+                    Optional<Resource> res = rm.getResource(loc);
+                    if (res.isPresent()) {
+                        try (InputStream in = res.get().open()) {
+                            return decodeToNativeImage(in.readAllBytes(), isPng);
+                        }
                     }
                 }
+            } catch (Throwable ignored) {
             }
-        } catch (Throwable ignored) {
-        }
 
-        // Direct classpath fallback — guaranteed available on Stage 2 Frame 1 before ReloadableResourceManager finishes
-        String cpPath = "/assets/" + loc.getNamespace() + "/" + loc.getPath();
-        try (InputStream in = WallpaperRenderer.class.getResourceAsStream(cpPath)) {
-            if (in != null) {
-                return registerSlideBytes(mc, in.readAllBytes(), isPng, "fibvisuals_wp_" + idx, cpPath);
+            // Direct classpath fallback — guaranteed available on Stage 2 Frame 1
+            String cpPath = "/assets/" + loc.getNamespace() + "/" + loc.getPath();
+            try (InputStream in = WallpaperRenderer.class.getResourceAsStream(cpPath)) {
+                if (in != null) {
+                    return decodeToNativeImage(in.readAllBytes(), isPng);
+                }
             }
-        } catch (Exception e) {
-            FibVisuals.LOGGER.warn("Failed to load bundled wallpaper {}: {}", cpPath, e.toString());
+        } catch (Throwable t) {
+            FibVisuals.LOGGER.warn("Failed to decode wallpaper {}: {}", src.label(), t.toString());
         }
         return null;
     }
 
     @Nullable
-    private LoadedSlide registerSlideBytes(Minecraft mc, byte[] bytes, boolean preferNativePng, String texPrefix, String label) {
+    private LoadedSlide uploadNativeImage(Minecraft mc, NativeImage nativeImg, String texPrefix, String label) {
+        DynamicTexture dynTex = null;
         try {
-            NativeImage nativeImg = decodeToNativeImage(bytes, preferNativePng);
-            if (nativeImg == null) {
-                FibVisuals.LOGGER.warn("Unsupported or unreadable wallpaper image: {}", label);
-                return null;
-            }
             int imgW = nativeImg.getWidth();
             int imgH = nativeImg.getHeight();
-            DynamicTexture dynTex = new DynamicTexture(nativeImg);
+            dynTex = new DynamicTexture(nativeImg);
             dynTex.setFilter(true, false);
             ResourceLocation id = mc.getTextureManager().register(texPrefix, dynTex);
             return new LoadedSlide(id, imgW, imgH);
         } catch (Throwable t) {
+            if (dynTex != null) {
+                try {
+                    dynTex.close();
+                } catch (Throwable ignored) {
+                }
+            } else {
+                try {
+                    nativeImg.close();
+                } catch (Throwable ignored) {
+                }
+            }
             FibVisuals.LOGGER.warn("Failed to register DynamicTexture for {}: {}", label, t.toString());
             return null;
         }
@@ -305,7 +432,6 @@ public final class WallpaperRenderer {
             try (ByteArrayInputStream bais = new ByteArrayInputStream(bytes)) {
                 return NativeImage.read(bais);
             } catch (Throwable ignored) {
-                // Fall through to ImageIO
             }
         }
 
@@ -320,6 +446,23 @@ public final class WallpaperRenderer {
         int w = buffered.getWidth();
         int h = buffered.getHeight();
         NativeImage nativeImg = new NativeImage(NativeImage.Format.RGBA, w, h, false);
+
+        // Fast-path for standard 3-byte BGR JPEGs (avoids BufferedImage.getRGB color-model conversion)
+        if (buffered.getType() == BufferedImage.TYPE_3BYTE_BGR
+                && buffered.getRaster().getDataBuffer() instanceof DataBufferByte db) {
+            byte[] data = db.getData();
+            int idx = 0;
+            for (int y = 0; y < h; y++) {
+                for (int x = 0; x < w; x++) {
+                    int b = data[idx++] & 0xFF;
+                    int g = data[idx++] & 0xFF;
+                    int r = data[idx++] & 0xFF;
+                    nativeImg.setPixelRGBA(x, y, 0xFF000000 | (b << 16) | (g << 8) | r);
+                }
+            }
+            return nativeImg;
+        }
+
         int[] argbRow = new int[w];
         for (int y = 0; y < h; y++) {
             buffered.getRGB(0, y, w, 1, argbRow, 0, w);
@@ -329,9 +472,7 @@ public final class WallpaperRenderer {
                 int r = (argb >>> 16) & 0xFF;
                 int g = (argb >>> 8) & 0xFF;
                 int b = argb & 0xFF;
-                // NativeImage.setPixelRGBA expects little-endian ABGR packed int
-                int abgr = (a << 24) | (b << 16) | (g << 8) | r;
-                nativeImg.setPixelRGBA(x, y, abgr);
+                nativeImg.setPixelRGBA(x, y, (a << 24) | (b << 16) | (g << 8) | r);
             }
         }
         return nativeImg;
@@ -351,12 +492,11 @@ public final class WallpaperRenderer {
         float fadeDur = theme.getFadeDurationSeconds();
         float zoomSpan = theme.getKenBurnsZoom();
 
-        int slot = ((int) Math.floor(t / slideDur) + slideStartOffset) % count;
+        int slot = ((int) Math.floor(t / slideDur)) % count;
         int nextSlot = (slot + 1) % count;
         float localTime = t % slideDur;
         float progress = localTime / slideDur;
 
-        // Subtle opposite pan direction per slide so consecutive slides feel cinematic
         float panDir = (slot % 2 == 0) ? 1.0f : -1.0f;
         float curZoom = 1.015f + zoomSpan * progress;
         float curOx = (-smoothMouseX * width * 0.010f) + panDir * (progress - 0.5f) * (width * 0.012f);
@@ -367,7 +507,7 @@ public final class WallpaperRenderer {
         float fadeStart = slideDur - fadeDur;
         if (localTime > fadeStart && fadeDur > 0.01f) {
             float u = Math.max(0.0f, Math.min(1.0f, (localTime - fadeStart) / fadeDur));
-            float blend = u * u * (3.0f - 2.0f * u); // smoothstep
+            float blend = u * u * (3.0f - 2.0f * u);
             float nextPanDir = (nextSlot % 2 == 0) ? 1.0f : -1.0f;
             float nextZoom = 1.015f + zoomSpan * (u * (fadeDur / slideDur));
             float nextOx = (-smoothMouseX * width * 0.010f) + nextPanDir * (-0.5f) * (width * 0.012f);
@@ -376,10 +516,6 @@ public final class WallpaperRenderer {
         }
     }
 
-    /**
-     * Aspect-ratio-preserving object-fit: cover using PoseStack float transforms
-     * for silky-smooth sub-pixel Ken Burns motion without stretching or integer jitter.
-     */
     private void drawCoverSubpixel(GuiGraphics g, LoadedSlide slide, int viewW, int viewH,
                                    float zoom, float offsetX, float offsetY, float alpha) {
         if (slide.width() <= 0 || slide.height() <= 0 || viewW <= 0 || viewH <= 0) {
@@ -409,6 +545,26 @@ public final class WallpaperRenderer {
         g.blit(slide.textureId(), 0, 0, 0, 0, slide.width(), slide.height(), slide.width(), slide.height());
         g.pose().popPose();
         RenderSystem.setShaderColor(1.0f, 1.0f, 1.0f, 1.0f);
+        RenderSystem.disableBlend();
+    }
+
+    private void renderScanlinesBatched(GuiGraphics g, int width, int height, float alpha) {
+        g.flush();
+        Matrix4f mat = g.pose().last().pose();
+        RenderSystem.enableBlend();
+        RenderSystem.defaultBlendFunc();
+        RenderSystem.setShader(GameRenderer::getPositionColorShader);
+        Tesselator tess = Tesselator.getInstance();
+        BufferBuilder bb = tess.getBuilder();
+        bb.begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.POSITION_COLOR);
+        for (int y = 0; y < height; y += 3) {
+            bb.vertex(mat, 0, y + 1, 0).color(0.0f, 0.0f, 0.0f, alpha).endVertex();
+            bb.vertex(mat, width, y + 1, 0).color(0.0f, 0.0f, 0.0f, alpha).endVertex();
+            bb.vertex(mat, width, y, 0).color(0.0f, 0.0f, 0.0f, alpha).endVertex();
+            bb.vertex(mat, 0, y, 0).color(0.0f, 0.0f, 0.0f, alpha).endVertex();
+        }
+        tess.end();
+        RenderSystem.disableBlend();
     }
 
     private void renderProceduralBackdrop(GuiGraphics g, int width, int height, float t, int accentRgb, float alpha) {
@@ -464,6 +620,7 @@ public final class WallpaperRenderer {
         RenderSystem.setShaderColor(1.0f, 1.0f, 1.0f, Math.max(0f, Math.min(1f, alpha)));
         g.blit(tex, drawX, drawY, 0, 0, drawW, drawH, drawW, drawH);
         RenderSystem.setShaderColor(1.0f, 1.0f, 1.0f, 1.0f);
+        RenderSystem.disableBlend();
     }
 
     private boolean textureExists(ResourceManager rm, ResourceLocation loc) {

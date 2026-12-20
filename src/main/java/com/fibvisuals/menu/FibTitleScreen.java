@@ -37,6 +37,9 @@ public class FibTitleScreen extends Screen {
 
     private int noticeToggleX, noticeToggleY, noticeToggleW, noticeToggleH;
     private boolean canShowNoticesPanel;
+    private int lastLayoutW = -1;
+    private int lastLayoutH = -1;
+    private String lastLayoutSceneId = "";
     private int noticePanelX, noticePanelY, noticePanelW;
 
     private int classicToggleX, classicToggleY, classicToggleW, classicToggleH;
@@ -103,7 +106,7 @@ public class FibTitleScreen extends Screen {
 
         // Bottom-right 3D scene switcher button
         boolean hasSceneSwitch = theme.isEnable3dMenuScene() && MenuSceneRenderer.get().getSceneCount() > 1;
-        String sceneLabel = "场景: " + MenuSceneRenderer.get().getActiveScene().displayName();
+        String sceneLabel = Component.translatable("fibvisuals.menu.scene_prefix", MenuSceneRenderer.get().getActiveScene().displayName()).getString();
         sceneToggleW = Math.min(148, Math.max(88, font.width(sceneLabel) + 14));
         sceneToggleH = bottomBarH;
 
@@ -165,7 +168,13 @@ public class FibTitleScreen extends Screen {
 
     @Override
     public void render(GuiGraphics g, int mouseX, int mouseY, float partialTick) {
-        recomputeLayout();
+        String curSceneId = MenuSceneRenderer.get().getActiveScene().id();
+        if (width != lastLayoutW || height != lastLayoutH || !curSceneId.equals(lastLayoutSceneId)) {
+            recomputeLayout();
+            lastLayoutW = width;
+            lastLayoutH = height;
+            lastLayoutSceneId = curSceneId;
+        }
         FibThemeConfig theme = FibThemeConfig.get();
         int accent = theme.getAccentColor();
 
@@ -249,7 +258,7 @@ public class FibTitleScreen extends Screen {
                     sceneHover ? 0xBB2A1116 : 0x77120C0F);
             g.fill(sceneToggleX, sceneToggleY + sceneToggleH - 1, sceneToggleX + sceneToggleW, sceneToggleY + sceneToggleH,
                     sceneHover ? accent : 0x66FF1F1F);
-            String sceneLabel = "场景: " + MenuSceneRenderer.get().getActiveScene().displayName();
+            String sceneLabel = Component.translatable("fibvisuals.menu.scene_prefix", MenuSceneRenderer.get().getActiveScene().displayName()).getString();
             if (font.width(sceneLabel) > sceneToggleW - 8) {
                 sceneLabel = font.plainSubstrByWidth(sceneLabel, sceneToggleW - 14) + "..";
             }

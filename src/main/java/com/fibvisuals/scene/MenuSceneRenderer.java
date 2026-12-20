@@ -2,6 +2,7 @@ package com.fibvisuals.scene;
 
 import com.fibvisuals.FibVisuals;
 import com.fibvisuals.mixin.LightTextureAccessor;
+import com.mojang.blaze3d.platform.Lighting;
 import com.mojang.blaze3d.platform.NativeImage;
 import com.mojang.blaze3d.shaders.FogShape;
 import com.mojang.blaze3d.systems.RenderSystem;
@@ -30,9 +31,11 @@ import org.joml.Vector4f;
 import org.lwjgl.opengl.GL11;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.Set;
 
 /**
  * Self-contained 3D perspective main menu scene renderer for Stage 3 (FibTitleScreen).
@@ -55,7 +58,15 @@ public final class MenuSceneRenderer {
     private final VirtualSceneWorld world = new VirtualSceneWorld();
     private final MenuPlayerRenderer playerRenderer = new MenuPlayerRenderer();
     private final List<SceneParticle> particles = new ArrayList<>();
+    private final Set<BlockPos> failedBlockPositions = new HashSet<>();
     private final Random rnd = new Random(0xF1B3D01L);
+    private final float[] scratchFogColor = new float[4];
+    private final Matrix4f scratchProj = new Matrix4f();
+    private final Matrix4f scratchView = new Matrix4f();
+    private final Matrix3f scratchNormal = new Matrix3f();
+    private final Vector4f scratchClip = new Vector4f();
+    private static final Vector3f KEY_LIGHT_DIR = new Vector3f(-0.42f, 0.58f, 0.68f).normalize();
+    private static final Vector3f RIM_LIGHT_DIR = new Vector3f(0.58f, 0.44f, -0.68f).normalize();
     private final long startNanos = System.nanoTime();
 
     private List<MenuSceneDefinition> scenes = List.of(MenuSceneDefinition.defaultCrimsonPerimeter());
@@ -107,10 +118,25 @@ public final class MenuSceneRenderer {
         return scenes.size();
     }
 
+    public synchronized void releaseSceneResources() {
+        world.clear();
+        particles.clear();
+        failedBlockPositions.clear();
+        playerRenderer.invalidateModels();
+        playerRenderer.resetReaction();
+        initialized = false;
+        menuLightmapReady = false;
+        lastLightmapGlowRgb = -1;
+        playerHitboxValid = false;
+    }
+
     public synchronized void cycleScene(Minecraft mc) {
         if (scenes.size() <= 1) return;
         activeIndex = (activeIndex + 1) % scenes.size();
         menuLightmapReady = false;
+        playerHitboxValid = false;
+        failedBlockPositions.clear();
+        playerRenderer.resetReaction();
         buildActiveScene(mc != null ? mc.getResourceManager() : null);
     }
 
@@ -232,7 +258,8 @@ public final class MenuSceneRenderer {
         // Backup fog & projection state so we never leak into other screens
         float prevFogStart = RenderSystem.getShaderFogStart();
         float prevFogEnd = RenderSystem.getShaderFogEnd();
-        float[] prevFogColor = RenderSystem.getShaderFogColor().clone();
+        float[] currentFog = RenderSystem.getShaderFogColor();
+        System.arraycopy(currentFog, 0, scratchFogColor, 0, Math.min(4, currentFog.length));
         FogShape prevFogShape = RenderSystem.getShaderFogShape();
 
         RenderSystem.backupProjectionMatrix();
@@ -251,7 +278,7 @@ public final class MenuSceneRenderer {
             int fbH = Math.max(1, mc.getWindow().getHeight());
             float aspect = fbW / (float) fbH;
 
-            Matrix4f proj = new Matrix4f().perspective((float) Math.toRadians(scene.fov()), aspect, 0.1f, 64.0f);
+            Matrix4f proj = scratchProj.identity().perspective((float) Math.toRadians(scene.fov()), aspect, 0.1f, 64.0f);
             RenderSystem.setProjectionMatrix(proj, VertexSorting.DISTANCE_TO_ORIGIN);
 
             // Per-scene spherical distance fog
@@ -271,24 +298,21 @@ public final class MenuSceneRenderer {
             RenderSystem.enableCull();
 
             // Key light from front-left + rim light from upper-right for strong character separation
-            RenderSystem.setShaderLights(
-                    new Vector3f(-0.42f, 0.58f, 0.68f).normalize(),
-                    new Vector3f(0.58f, 0.44f, -0.68f).normalize()
-            );
+            RenderSystem.setShaderLights(KEY_LIGHT_DIR, RIM_LIGHT_DIR);
 
             // Camera with subtle breathing sway + mouse parallax
             float camX = scene.camX() + smoothMouseX * scene.parallaxStrength() + Mth.sin(timeSec * 0.42f) * 0.05f;
             float camY = scene.camY() - smoothMouseY * (scene.parallaxStrength() * 0.42f) + Mth.cos(timeSec * 0.35f) * 0.03f;
             float camZ = scene.camZ() + Mth.sin(timeSec * 0.28f) * 0.04f;
 
-            Matrix4f viewMat = new Matrix4f().lookAt(
+            Matrix4f viewMat = scratchView.identity().lookAt(
                     camX, camY, camZ,
                     scene.lookX(), scene.lookY(), scene.lookZ(),
                     0.0f, 1.0f, 0.0f
             );
 
             // Project light source into 2D GUI screen coordinates for screen-space bloom overlay
-            Vector4f clip = new Vector4f(scene.lightX(), scene.lightY(), scene.lightZ(), 1.0f);
+            Vector4f clip = scratchClip.set(scene.lightX(), scene.lightY(), scene.lightZ(), 1.0f);
             viewMat.transform(clip);
             proj.transform(clip);
             if (clip.w > 0.01f) {
@@ -303,14 +327,15 @@ public final class MenuSceneRenderer {
 
             PoseStack pose = new PoseStack();
             pose.last().pose().mul(viewMat);
-            pose.last().normal().mul(new Matrix3f(viewMat));
+            pose.last().normal().mul(scratchNormal.set(viewMat));
 
             MultiBufferSource.BufferSource bufferSource = mc.renderBuffers().bufferSource();
             BlockRenderDispatcher blockRenderer = mc.getBlockRenderer();
 
-            // Render all blocks in VirtualSceneWorld with distance-based light
+            // Render all blocks in VirtualSceneWorld with per-block safety guard (Embeddium / modded block isolation)
             for (Map.Entry<BlockPos, BlockState> entry : world.getBlocks().entrySet()) {
                 BlockPos bp = entry.getKey();
+                if (failedBlockPositions.contains(bp)) continue;
                 BlockState state = entry.getValue();
                 int light = world.computePackedLight(
                         bp.getX() + 0.5, bp.getY() + 0.5, bp.getZ() + 0.5,
@@ -318,8 +343,14 @@ public final class MenuSceneRenderer {
                 );
                 pose.pushPose();
                 pose.translate(bp.getX(), bp.getY(), bp.getZ());
-                blockRenderer.renderSingleBlock(state, pose, bufferSource, light, OverlayTexture.NO_OVERLAY);
-                pose.popPose();
+                try {
+                    blockRenderer.renderSingleBlock(state, pose, bufferSource, light, OverlayTexture.NO_OVERLAY);
+                } catch (Throwable blockErr) {
+                    failedBlockPositions.add(bp);
+                    FibVisuals.LOGGER.warn("Skipping incompatible 3D menu block {} at {}: {}", state, bp, blockErr.toString());
+                } finally {
+                    pose.popPose();
+                }
             }
 
             // Render live armed player skin with dedicated hero fill light so face/gear stay crisp
@@ -349,10 +380,14 @@ public final class MenuSceneRenderer {
             }
             return false;
         } finally {
+            RenderSystem.depthMask(true);
+            RenderSystem.enableCull();
+            RenderSystem.disableBlend();
             RenderSystem.disableDepthTest();
+            Lighting.setupForFlatItems();
             RenderSystem.setShaderFogStart(prevFogStart);
             RenderSystem.setShaderFogEnd(prevFogEnd);
-            RenderSystem.setShaderFogColor(prevFogColor[0], prevFogColor[1], prevFogColor[2], prevFogColor[3]);
+            RenderSystem.setShaderFogColor(scratchFogColor[0], scratchFogColor[1], scratchFogColor[2], scratchFogColor[3]);
             RenderSystem.setShaderFogShape(prevFogShape);
             modelView.popPose();
             RenderSystem.applyModelViewMatrix();
@@ -371,8 +406,8 @@ public final class MenuSceneRenderer {
         boolean sitting = scene.playerPose() == MenuSceneDefinition.PlayerPose.SIT_ARMED_CAMPFIRE
                 || scene.playerPose() == MenuSceneDefinition.PlayerPose.SIT_REST;
 
-        float[] top = projectToGui(viewMat, proj, px, py + 1.88f, pz, width, height);
-        float[] neck = projectToGui(viewMat, proj, px, py + 1.38f, pz, width, height);
+        float[] top = projectToGui(viewMat, proj, px, py + 1.76f, pz, width, height);
+        float[] neck = projectToGui(viewMat, proj, px, py + 1.31f, pz, width, height);
         float[] bot = projectToGui(viewMat, proj, px, py + (sitting ? 0.35f : 0.08f), pz, width, height);
         if (top == null || neck == null || bot == null) {
             playerHitboxValid = false;
@@ -525,18 +560,29 @@ public final class MenuSceneRenderer {
         }
         tess.end();
 
-        // 2. Cinematic 4-edge vignette + left-side readable menu shadow
-        RenderSystem.disableBlend();
-        g.fillGradient(0, 0, width, (int) (height * 0.20f), 0xA8050306, 0x00050306);
-        g.fillGradient(0, (int) (height * 0.74f), width, height, 0x00070406, 0xC8070406);
-
+        // 2. Cinematic 4-edge vignette + left-side readable menu shadow in ONE batched pass (ImmediatelyFast-safe)
+        g.flush();
         RenderSystem.enableBlend();
         RenderSystem.defaultBlendFunc();
         RenderSystem.setShader(GameRenderer::getPositionColorShader);
+        float topFadeEnd = height * 0.20f;
+        float botFadeStart = height * 0.74f;
         float leftFadeEnd = Math.max(200.0f, width * 0.42f);
         float rightFadeStart = width * 0.80f;
 
         bb.begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.POSITION_COLOR);
+        // Top vignette
+        bb.vertex(mat, 0, topFadeEnd, 0).color(0.02f, 0.012f, 0.024f, 0.0f).endVertex();
+        bb.vertex(mat, width, topFadeEnd, 0).color(0.02f, 0.012f, 0.024f, 0.0f).endVertex();
+        bb.vertex(mat, width, 0, 0).color(0.02f, 0.012f, 0.024f, 0.66f).endVertex();
+        bb.vertex(mat, 0, 0, 0).color(0.02f, 0.012f, 0.024f, 0.66f).endVertex();
+
+        // Bottom vignette
+        bb.vertex(mat, 0, height, 0).color(0.027f, 0.016f, 0.024f, 0.78f).endVertex();
+        bb.vertex(mat, width, height, 0).color(0.027f, 0.016f, 0.024f, 0.78f).endVertex();
+        bb.vertex(mat, width, botFadeStart, 0).color(0.027f, 0.016f, 0.024f, 0.0f).endVertex();
+        bb.vertex(mat, 0, botFadeStart, 0).color(0.027f, 0.016f, 0.024f, 0.0f).endVertex();
+
         // Left menu scrim gradient
         bb.vertex(mat, 0, height, 0).color(0.03f, 0.02f, 0.03f, 0.72f).endVertex();
         bb.vertex(mat, leftFadeEnd, height, 0).color(0.03f, 0.02f, 0.03f, 0.0f).endVertex();

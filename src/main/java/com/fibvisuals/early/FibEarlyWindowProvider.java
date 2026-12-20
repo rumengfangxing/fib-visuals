@@ -22,6 +22,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
 import java.util.function.IntSupplier;
@@ -65,7 +66,7 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
     private volatile String cachedStatusText = "INITIALIZING MOD LOADER";
 
     // Windows AWT relay state
-    private WindowsAwtSplashWindow awtSplash;
+    private final AtomicReference<WindowsAwtSplashWindow> awtSplashRef = new AtomicReference<>();
 
     // Non-Windows OpenGL fallback state
     private Thread renderThread;
@@ -110,9 +111,10 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
         if (USE_WIN_AWT_RELAY) {
             probeGlVersionHidden();
             Path gameDir = resolveGameDir(arguments);
-            awtSplash = new WindowsAwtSplashWindow(reqW, reqH, gameDir, animator, () -> cachedStatusText);
+            awtSplashRef.set(new WindowsAwtSplashWindow(reqW, reqH, gameDir, animator, () -> cachedStatusText));
             Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-                if (awtSplash != null) awtSplash.close();
+                WindowsAwtSplashWindow splash = awtSplashRef.getAndSet(null);
+                if (splash != null) splash.close();
             }, "fibvisuals-splash-shutdown"));
             LOGGER.info("Initialized fibvisuals early splash (OpenGL {}) via Windows 60FPS AWT dual-window relay", glVersion);
             return this::periodicTick;
@@ -213,10 +215,13 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
     public void updateFramebufferSize(IntConsumer width, IntConsumer height) {
         if (window != 0L) {
             updateFramebufferDimensions();
-        } else if (awtSplash != null) {
-            WindowsAwtSplashWindow.WindowGeometry g = awtSplash.getWindowGeometry();
-            fbWidthRef.set(g.width());
-            fbHeightRef.set(g.height());
+        } else {
+            WindowsAwtSplashWindow splash = awtSplashRef.get();
+            if (splash != null) {
+                WindowsAwtSplashWindow.WindowGeometry g = splash.getWindowGeometry();
+                fbWidthRef.set(g.width());
+                fbHeightRef.set(g.height());
+            }
         }
         width.accept(fbWidthRef.get());
         height.accept(fbHeightRef.get());
@@ -227,8 +232,9 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
         handoffRequested.set(true);
 
         if (USE_WIN_AWT_RELAY) {
-            WindowsAwtSplashWindow.WindowGeometry geom = awtSplash != null
-                    ? awtSplash.getWindowGeometry()
+            WindowsAwtSplashWindow splashNow = awtSplashRef.get();
+            WindowsAwtSplashWindow.WindowGeometry geom = splashNow != null
+                    ? splashNow.getWindowGeometry()
                     : new WindowsAwtSplashWindow.WindowGeometry(100, 100, 854, 480, false);
             int fallbackW = width.getAsInt() > 0 ? width.getAsInt() : 854;
             int fallbackH = height.getAsInt() > 0 ? height.getAsInt() : 480;
@@ -262,8 +268,12 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
                     return;
                 }
                 if (!gameWindowRevealed.get()) {
-                    LOGGER.info("Safety watchdog revealing Minecraft window after 15s");
-                    revealGameWindowAndCloseSplash();
+                    // Never invoke GLFW window APIs off the main thread; only close the AWT splash safely if stuck
+                    WindowsAwtSplashWindow stuck = awtSplashRef.getAndSet(null);
+                    if (stuck != null) {
+                        LOGGER.warn("Safety watchdog closing AWT splash after 15s (awaiting main-thread reveal)");
+                        stuck.close();
+                    }
                 }
             }, "fibvisuals-reveal-watchdog");
             watchdog.setDaemon(true);
@@ -310,10 +320,11 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
         }
         System.getProperties().remove(REVEAL_PROP_KEY);
         long win = this.window;
+        WindowsAwtSplashWindow splash = awtSplashRef.getAndSet(null);
         if (win != 0L) {
             try {
-                if (awtSplash != null) {
-                    WindowsAwtSplashWindow.WindowGeometry g = awtSplash.getWindowGeometry();
+                if (splash != null) {
+                    WindowsAwtSplashWindow.WindowGeometry g = splash.getWindowGeometry();
                     if (g.maximized()) {
                         // Place inside the exact same monitor before maximizing so multi-monitor stays consistent
                         glfwSetWindowPos(win, g.x() + 40, g.y() + 40);
@@ -332,9 +343,8 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
                 LOGGER.warn("Error revealing Minecraft window: {}", t.toString());
             }
         }
-        if (awtSplash != null) {
-            awtSplash.close();
-            awtSplash = null;
+        if (splash != null) {
+            splash.close();
         }
     }
 

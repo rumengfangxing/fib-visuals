@@ -6,10 +6,12 @@ import com.fibvisuals.scene.MenuPlayerRenderer;
 import com.fibvisuals.scene.MenuSceneRenderer;
 import com.fibvisuals.theme.FibThemeConfig;
 import com.fibvisuals.theme.WallpaperRenderer;
+import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.TitleScreen;
 import net.minecraft.server.packs.resources.ResourceManager;
 import net.minecraft.server.packs.resources.ResourceManagerReloadListener;
 import net.minecraftforge.api.distmarker.Dist;
+import net.minecraftforge.client.event.ClientPlayerNetworkEvent;
 import net.minecraftforge.client.event.RegisterClientReloadListenersEvent;
 import net.minecraftforge.client.event.ScreenEvent;
 import net.minecraftforge.eventbus.api.EventPriority;
@@ -20,7 +22,7 @@ import net.minecraftforge.fml.event.lifecycle.FMLLoadCompleteEvent;
 
 /**
  * Client-only event hooks for theme hot-reload, early player skin preloading,
- * and seamless TitleScreen takeover.
+ * seamless TitleScreen takeover, and in-game VRAM/scene cleanup.
  */
 public final class ClientVisualHooks {
     private static boolean allowVanillaTitleOnce = false;
@@ -72,6 +74,14 @@ public final class ClientVisualHooks {
                         FibThemeConfig.get().isEnable3dMenuScene());
                 event.setNewScreen(new FibTitleScreen());
             }
+        }
+
+        @SubscribeEvent
+        public static void onClientLoggingIn(ClientPlayerNetworkEvent.LoggingIn event) {
+            // Release ~40-80 MiB of Stage-2 wallpaper VRAM/off-heap buffers and Stage-3 3D menu caches
+            // once the player enters a world; both re-initialize lazily on return to TitleScreen.
+            WallpaperRenderer.get().releaseTextures(Minecraft.getInstance());
+            MenuSceneRenderer.get().releaseSceneResources();
         }
     }
 }

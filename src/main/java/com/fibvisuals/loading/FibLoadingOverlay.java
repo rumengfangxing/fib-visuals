@@ -7,6 +7,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.screens.LoadingOverlay;
+import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.packs.resources.ReloadInstance;
 import net.minecraft.util.Mth;
@@ -18,12 +19,19 @@ import java.util.function.Consumer;
 /**
  * Stage 2 custom LoadingOverlay.
  * Smoothly fades from Stage 1's dark film-grain backdrop into the live WallpaperRenderer,
- * and crossfades seamlessly into FibTitleScreen (3D scene or 2D wallpaper) with zero cut.
+ * then executes a 3-phase cinematic Dip-to-Black transition into the main menu / target screen:
+ *   Phase 1 (0..340ms):   Loading wallpaper & UI smoothly dip into obsidian black (#080608)
+ *   Phase 2 (340..480ms): Pure black hold while FibTitleScreen warms up its first 3D frame behind the curtain
+ *   Phase 3 (480..960ms): Black curtain smoothly fades out (smoothstep) to reveal the live 3D main menu
  */
 public class FibLoadingOverlay extends LoadingOverlay {
     private static final String STAGE2_REVEAL_PROP = "fibvisuals.stage2.reveal";
     private static final long FADE_IN_MS = 450L;
-    private static final long FADE_OUT_MS = 520L;
+    private static final long DIP_TO_BLACK_MS = 340L;
+    private static final long DIP_BLACK_HOLD_MS = 140L;
+    private static final long DIP_FROM_BLACK_MS = 480L;
+    private static final long TOTAL_DIP_MS = DIP_TO_BLACK_MS + DIP_BLACK_HOLD_MS + DIP_FROM_BLACK_MS;
+    private static final int BLACK_CURTAIN_RGB = 0x080608;
 
     private final Minecraft fibMc;
     private final ReloadInstance fibReload;
@@ -59,6 +67,11 @@ public class FibLoadingOverlay extends LoadingOverlay {
         }
     }
 
+    private static float smoothstep(float u) {
+        float c = Mth.clamp(u, 0.0f, 1.0f);
+        return c * c * (3.0f - 2.0f * c);
+    }
+
     @Override
     public void render(GuiGraphics g, int mouseX, int mouseY, float partialTick) {
         int w = fibMc.getWindow().getGuiScaledWidth();
@@ -82,37 +95,62 @@ public class FibLoadingOverlay extends LoadingOverlay {
 
         if (fibReload.isDone() && fadeOutStartMs == -1L) {
             fadeOutStartMs = now;
+            Screen beforeFinish = fibMc.screen;
             try {
                 fibReload.checkExceptions();
                 fibOnFinish.accept(Optional.empty());
             } catch (Throwable t) {
                 fibOnFinish.accept(Optional.of(t));
             }
-            if (fibMc.screen != null) {
+            // Only re-init if fibOnFinish did not already replace & initialize the screen
+            if (fibMc.screen != null && fibMc.screen == beforeFinish) {
                 fibMc.screen.init(fibMc, w, h);
             }
         }
 
         float fadeInAlpha = fibFadeIn ? Mth.clamp((now - openTimeMs) / (float) FADE_IN_MS, 0.0f, 1.0f) : 1.0f;
-        float fadeOutAlpha = fadeOutStartMs >= 0L ? 1.0f - Mth.clamp((now - fadeOutStartMs) / (float) FADE_OUT_MS, 0.0f, 1.0f) : 1.0f;
-        float overlayAlpha = Math.min(fadeInAlpha, fadeOutAlpha);
+        long dipElapsed = fadeOutStartMs >= 0L ? Math.max(0L, now - fadeOutStartMs) : -1L;
 
-        // If fading out into a world/screen underneath, render the screen first
-        if (fadeOutStartMs >= 0L && fibMc.screen != null) {
-            fibMc.screen.render(g, mouseX, mouseY, partialTick);
+        if (dipElapsed < 0L) {
+            // Active loading state: wallpaper + progress UI
+            renderLoadingBackdropAndUi(g, w, h, mouseX, mouseY, now, theme, fadeInAlpha);
+        } else if (dipElapsed < DIP_TO_BLACK_MS) {
+            // Phase 1: Loading screen stays visible underneath while obsidian black curtain fades in (0 -> 1)
+            renderLoadingBackdropAndUi(g, w, h, mouseX, mouseY, now, theme, fadeInAlpha);
+            float blackAlpha = smoothstep(dipElapsed / (float) DIP_TO_BLACK_MS);
+            drawBlackCurtain(g, w, h, blackAlpha);
+        } else if (dipElapsed < DIP_TO_BLACK_MS + DIP_BLACK_HOLD_MS) {
+            // Phase 2: Pure black hold while target screen (FibTitleScreen 3D scene) warms up silently underneath
+            if (fibMc.screen != null) {
+                fibMc.screen.render(g, mouseX, mouseY, partialTick);
+            }
+            drawBlackCurtain(g, w, h, 1.0f);
+        } else {
+            // Phase 3: Black curtain smoothly fades out (1 -> 0) to reveal live main menu with zero double-exposure
+            if (fibMc.screen != null) {
+                fibMc.screen.render(g, mouseX, mouseY, partialTick);
+            }
+            float revealU = (dipElapsed - DIP_TO_BLACK_MS - DIP_BLACK_HOLD_MS) / (float) DIP_FROM_BLACK_MS;
+            float blackAlpha = 1.0f - smoothstep(revealU);
+            if (blackAlpha > 0.004f) {
+                drawBlackCurtain(g, w, h, blackAlpha);
+            }
         }
 
-        // When fading into 2D FibTitleScreen, the screen underneath already renders the exact same live WallpaperRenderer.
-        // When 3D menu scene is enabled, keep rendering WallpaperRenderer with overlayAlpha so the wallpaper crossfades smoothly into the 3D scene.
-        boolean fadingInto2dFibTitle = fadeOutStartMs >= 0L
-                && !theme.isEnable3dMenuScene()
-                && fibMc.screen != null
-                && fibMc.screen.getClass().getName().equals("com.fibvisuals.menu.FibTitleScreen");
-        if (!fadingInto2dFibTitle) {
-            WallpaperRenderer.get().render(g, w, h, mouseX, mouseY, overlayAlpha);
-        }
+        renderedFrames++;
 
-        // Progress calculation
+        // Complete handoff after full 3-phase dip-to-black finishes
+        if (dipElapsed >= TOTAL_DIP_MS) {
+            revealStage2WindowIfPending();
+            fibMc.setOverlay(null);
+        }
+    }
+
+    private void renderLoadingBackdropAndUi(
+            GuiGraphics g, int w, int h, int mouseX, int mouseY, long now, FibThemeConfig theme, float overlayAlpha
+    ) {
+        WallpaperRenderer.get().render(g, w, h, mouseX, mouseY, overlayAlpha);
+
         float rawProgress = Mth.clamp(fibReload.getActualProgress(), 0.0f, 1.0f);
         smoothProgress = Mth.lerp(0.18f, smoothProgress, rawProgress);
 
@@ -121,7 +159,7 @@ public class FibLoadingOverlay extends LoadingOverlay {
         int white = WallpaperRenderer.withAlpha(0xFFF4F1F2, overlayAlpha);
         int muted = WallpaperRenderer.withAlpha(0xFFD0C8CC, overlayAlpha * 0.92f);
 
-        // Center brand wordmark (with subtle drop shadow for crisp contrast over wallpapers)
+        // Center brand wordmark
         String title = theme.getBrandTitle();
         float titleScale = Math.max(1.5f, Math.min(2.6f, w / 340.0f));
         int titleY = (int) (h * 0.40f);
@@ -132,7 +170,7 @@ public class FibLoadingOverlay extends LoadingOverlay {
         g.drawString(font, title, -tw / 2, 0, white, true);
         g.pose().popPose();
 
-        // Subtitle + crimson divider
+        // Subtitle
         String subtitle = theme.getBrandSubtitle();
         int subY = titleY + (int) (13 * titleScale);
         int subW = font.width(subtitle);
@@ -164,14 +202,12 @@ public class FibLoadingOverlay extends LoadingOverlay {
             int tipW = font.width(tip);
             g.drawString(font, tip, Math.max(16, (w - tipW) / 2), barY + 12, muted, true);
         }
+    }
 
-        renderedFrames++;
-
-        // Complete handoff
-        if (fadeOutStartMs >= 0L && (now - fadeOutStartMs) >= FADE_OUT_MS) {
-            revealStage2WindowIfPending();
-            fibMc.setOverlay(null);
-        }
+    private static void drawBlackCurtain(GuiGraphics g, int w, int h, float alpha) {
+        int a = Math.max(0, Math.min(255, Math.round(alpha * 255.0f)));
+        if (a <= 0) return;
+        g.fill(0, 0, w, h, (a << 24) | BLACK_CURTAIN_RGB);
     }
 
     @Override
