@@ -60,6 +60,7 @@ public final class MenuPlayerRenderer {
     private record SkinData(ResourceLocation location, boolean slim) {}
     private static volatile boolean skinPreloadRequested = false;
     private static volatile int skinPreloadAttempts = 0;
+    private static volatile boolean customSkinLoaded = false;
     private static volatile SkinData cachedSkin;
 
     // Hero scale multiplier so TaCZ pistols read crisply in 3D menu close-up
@@ -224,6 +225,10 @@ public final class MenuPlayerRenderer {
         }
     }
 
+    public static boolean isCustomSkinReady() {
+        return customSkinLoaded;
+    }
+
     private static void ensureSkinRequested(Minecraft mc) {
         if (mc == null) return;
         GameProfile profile = mc.getUser() != null ? mc.getUser().getGameProfile() : null;
@@ -251,6 +256,7 @@ public final class MenuPlayerRenderer {
                     String modelMeta = tex != null ? tex.getMetadata("model") : null;
                     boolean slim = "slim".equals(modelMeta);
                     cachedSkin = new SkinData(loc, slim);
+                    customSkinLoaded = true;
                     FibVisuals.LOGGER.info("Local player skin ready for 3D menu: {} (slim={})", loc, slim);
                 }
             }, true);
@@ -1073,12 +1079,12 @@ public final class MenuPlayerRenderer {
                 m.head.zRot = Mth.lerp(env, m.head.zRot, 0.09f);
                 m.body.yRot = Mth.lerp(env, m.body.yRot, m.body.yRot - 0.10f);
 
-                arms.leftUpper.xRot = Mth.lerp(env, arms.leftUpper.xRot, -0.82f);
-                arms.leftUpper.yRot = Mth.lerp(env, arms.leftUpper.yRot, 0.24f + wave * 0.18f);
-                arms.leftUpper.zRot = Mth.lerp(env, arms.leftUpper.zRot, -0.16f);
-                arms.leftForearm.xRot = Mth.lerp(env, arms.leftForearm.xRot, -1.05f);
-                arms.leftForearm.yRot = Mth.lerp(env, arms.leftForearm.yRot, 0.20f + wave * 0.42f);
-                arms.leftForearm.zRot = Mth.lerp(env, arms.leftForearm.zRot, -0.25f + wave * 0.18f);
+                arms.leftUpper.xRot = Mth.lerp(env, arms.leftUpper.xRot, -0.94f);
+                arms.leftUpper.yRot = Mth.lerp(env, arms.leftUpper.yRot, 0.18f + wave * 0.18f);
+                arms.leftUpper.zRot = Mth.lerp(env, arms.leftUpper.zRot, -0.22f);
+                arms.leftForearm.xRot = Mth.lerp(env, arms.leftForearm.xRot, -0.84f);
+                arms.leftForearm.yRot = Mth.lerp(env, arms.leftForearm.yRot, 0.16f + wave * 0.40f);
+                arms.leftForearm.zRot = Mth.lerp(env, arms.leftForearm.zRot, -0.22f + wave * 0.18f);
             }
             case POINT_CAMERA -> {
                 // 伸手指镜头 ("你等着"): slight lean forward, crisp left arm straight toward camera, cold stare & hold
@@ -1159,12 +1165,13 @@ public final class MenuPlayerRenderer {
                 m.head.yRot = Mth.lerp(env, m.head.yRot, -0.18f);
                 m.head.zRot = Mth.lerp(env, m.head.zRot, -0.07f);
 
-                arms.rightUpper.xRot = Mth.lerp(env, arms.rightUpper.xRot, -0.58f);
-                arms.rightUpper.yRot = Mth.lerp(env, arms.rightUpper.yRot, -0.26f);
-                arms.rightUpper.zRot = Mth.lerp(env, arms.rightUpper.zRot, 0.22f);
-                arms.rightForearm.xRot = Mth.lerp(env, arms.rightForearm.xRot, -0.96f);
-                arms.rightForearm.yRot = Mth.lerp(env, arms.rightForearm.yRot, -0.35f);
-                arms.rightForearm.zRot = Mth.lerp(env, arms.rightForearm.zRot, 0.42f);
+                // Keep 1.48x TaCZ pistol cleanly forward & outward of torso in both standing & seated poses
+                arms.rightUpper.xRot = Mth.lerp(env, arms.rightUpper.xRot, -0.88f);
+                arms.rightUpper.yRot = Mth.lerp(env, arms.rightUpper.yRot, -0.10f);
+                arms.rightUpper.zRot = Mth.lerp(env, arms.rightUpper.zRot, 0.28f);
+                arms.rightForearm.xRot = Mth.lerp(env, arms.rightForearm.xRot, -0.62f);
+                arms.rightForearm.yRot = Mth.lerp(env, arms.rightForearm.yRot, -0.20f);
+                arms.rightForearm.zRot = Mth.lerp(env, arms.rightForearm.zRot, 0.48f);
             }
             case NONE -> {
             }

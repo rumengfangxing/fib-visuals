@@ -28,7 +28,7 @@ public class FibTitleScreen extends Screen {
     private static final int FOOTER_PADDING = 26;
 
     private final List<NavButton> navButtons = new ArrayList<>();
-    private boolean noticesExpanded = true;
+    private boolean noticesExpanded = false;
 
     private int marginX;
     private int headerY;

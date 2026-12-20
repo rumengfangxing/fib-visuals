@@ -3,6 +3,8 @@ package com.fibvisuals.early;
 import net.minecraftforge.fml.loading.FMLConfig;
 import net.minecraftforge.fml.loading.FMLPaths;
 import net.minecraftforge.fml.loading.ImmediateWindowProvider;
+import net.minecraftforge.fml.loading.progress.Message;
+import net.minecraftforge.fml.loading.progress.ProgressMeter;
 import net.minecraftforge.fml.loading.progress.StartupNotificationManager;
 import org.lwjgl.BufferUtils;
 import org.lwjgl.glfw.GLFWVidMode;
@@ -39,9 +41,10 @@ import static org.lwjgl.opengl.GL32C.*;
  * Windows dual-window seamless relay:
  * - Stage 1 runs in a pure Java AWT 60 FPS window (WindowsAwtSplashWindow) on its own native Win32
  *   message pump — zero GLFW/OpenGL/Ixeris contention, zero "(Not Responding)" freezes during both
- *   FML/Mixin scanning (~10s) AND Minecraft.<init> / ModernUI / Embeddium init (~22s).
- * - setupMinecraftWindow() creates the real GLFW game window invisibly at the exact same bounds,
- *   then FibLoadingOverlay's first frame triggers revealGameWindowAndCloseSplash() for a zero-cut swap.
+ *   FML/Mixin scanning AND Minecraft.<init> / mod construction.
+ * - setupMinecraftWindow() creates the real GLFW game window invisibly and keeps the AWT splash alive
+ *   until FibLoadingOverlay renders its first frame and invokes revealGameWindowAndCloseSplash(),
+ *   preserving maximized/multi-monitor geometry with zero desktop flash.
  * - Non-Windows platforms retain the OpenGL async render thread path.
  */
 public class FibEarlyWindowProvider implements ImmediateWindowProvider {
@@ -63,10 +66,13 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
 
     private volatile long window;
     private volatile String glVersion = "3.2";
-    private volatile String cachedStatusText = "INITIALIZING MOD LOADER";
+    private volatile WindowsAwtSplashWindow.StartupSnapshot cachedSnapshot =
+            new WindowsAwtSplashWindow.StartupSnapshot("INITIALIZING MOD LOADER", -1.0f);
 
     // Windows AWT relay state
     private final AtomicReference<WindowsAwtSplashWindow> awtSplashRef = new AtomicReference<>();
+    private volatile WindowsAwtSplashWindow.WindowGeometry lastKnownGeometry =
+            new WindowsAwtSplashWindow.WindowGeometry(100, 100, 854, 480, false);
 
     // Non-Windows OpenGL fallback state
     private Thread renderThread;
@@ -111,10 +117,14 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
         if (USE_WIN_AWT_RELAY) {
             probeGlVersionHidden();
             Path gameDir = resolveGameDir(arguments);
-            awtSplashRef.set(new WindowsAwtSplashWindow(reqW, reqH, gameDir, animator, () -> cachedStatusText));
+            WindowsAwtSplashWindow splash = new WindowsAwtSplashWindow(
+                    reqW, reqH, gameDir, animator, this::readLiveStartupSnapshot
+            );
+            awtSplashRef.set(splash);
+            lastKnownGeometry = splash.getWindowGeometry();
             Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-                WindowsAwtSplashWindow splash = awtSplashRef.getAndSet(null);
-                if (splash != null) splash.close();
+                WindowsAwtSplashWindow s = awtSplashRef.getAndSet(null);
+                if (s != null) s.close();
             }, "fibvisuals-splash-shutdown"));
             LOGGER.info("Initialized fibvisuals early splash (OpenGL {}) via Windows 60FPS AWT dual-window relay", glVersion);
             return this::periodicTick;
@@ -207,7 +217,7 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
         long now = System.nanoTime();
         if (now - lastStatusPollNanos > 125_000_000L) {
             lastStatusPollNanos = now;
-            cachedStatusText = readSafeStartupMessage();
+            cachedSnapshot = readLiveStartupSnapshot();
         }
     }
 
@@ -219,6 +229,7 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
             WindowsAwtSplashWindow splash = awtSplashRef.get();
             if (splash != null) {
                 WindowsAwtSplashWindow.WindowGeometry g = splash.getWindowGeometry();
+                lastKnownGeometry = g;
                 fbWidthRef.set(g.width());
                 fbHeightRef.set(g.height());
             }
@@ -235,7 +246,9 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
             WindowsAwtSplashWindow splashNow = awtSplashRef.get();
             WindowsAwtSplashWindow.WindowGeometry geom = splashNow != null
                     ? splashNow.getWindowGeometry()
-                    : new WindowsAwtSplashWindow.WindowGeometry(100, 100, 854, 480, false);
+                    : lastKnownGeometry;
+            lastKnownGeometry = geom;
+
             int fallbackW = width.getAsInt() > 0 ? width.getAsInt() : 854;
             int fallbackH = height.getAsInt() > 0 ? height.getAsInt() : 480;
             int targetW = geom.maximized() ? fallbackW : geom.width();
@@ -245,40 +258,22 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
                 winTitle = "Fungal Infection : Blasphemy";
             }
 
-            // Create the real Minecraft GLFW window invisibly on the exact thread Forge/Ixeris expects
+            // Create the real Minecraft GLFW window invisibly on the exact thread Forge/Ixeris expects.
+            // Keep the AWT splash alive until FibLoadingOverlay's first frame reveals the GLFW window
+            // (no premature 15s timeout that would flash desktop & erase maximized state on 300-mod packs).
             window = createGlfwWindow(targetW, targetH, winTitle, false);
             glfwSetWindowPos(window, geom.x(), geom.y());
             glfwMakeContextCurrent(window);
             GL.createCapabilities();
             updateFramebufferDimensions();
 
-            // Pre-clear to matching dark charcoal so first revealed frame never flashes white
-            glClearColor(0.048f, 0.036f, 0.044f, 1.0f);
+            // Pre-clear to matching obsidian charcoal so first revealed frame never flashes white
+            glClearColor(0.031f, 0.024f, 0.031f, 1.0f);
             glClear(GL_COLOR_BUFFER_BIT);
             glfwSwapBuffers(window);
 
             // Register one-shot cross-layer reveal hook for FibLoadingOverlay's first rendered frame
             System.getProperties().put(REVEAL_PROP_KEY, (Runnable) this::revealGameWindowAndCloseSplash);
-
-            // Safety watchdog: ensure game window always reveals even if another mod bypasses LoadingOverlay
-            Thread watchdog = new Thread(() -> {
-                try {
-                    Thread.sleep(15_000L);
-                } catch (InterruptedException ignored) {
-                    return;
-                }
-                if (!gameWindowRevealed.get()) {
-                    // Never invoke GLFW window APIs off the main thread; only close the AWT splash safely if stuck
-                    WindowsAwtSplashWindow stuck = awtSplashRef.getAndSet(null);
-                    if (stuck != null) {
-                        LOGGER.warn("Safety watchdog closing AWT splash after 15s (awaiting main-thread reveal)");
-                        stuck.close();
-                    }
-                }
-            }, "fibvisuals-reveal-watchdog");
-            watchdog.setDaemon(true);
-            watchdog.start();
-
             return window;
         }
 
@@ -321,23 +316,28 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
         System.getProperties().remove(REVEAL_PROP_KEY);
         long win = this.window;
         WindowsAwtSplashWindow splash = awtSplashRef.getAndSet(null);
+        WindowsAwtSplashWindow.WindowGeometry g = splash != null ? splash.getWindowGeometry() : lastKnownGeometry;
+        if (g != null) {
+            lastKnownGeometry = g;
+        }
+
         if (win != 0L) {
             try {
-                if (splash != null) {
-                    WindowsAwtSplashWindow.WindowGeometry g = splash.getWindowGeometry();
-                    if (g.maximized()) {
-                        // Place inside the exact same monitor before maximizing so multi-monitor stays consistent
-                        glfwSetWindowPos(win, g.x() + 40, g.y() + 40);
-                        glfwShowWindow(win);
-                        glfwMaximizeWindow(win);
-                    } else {
-                        glfwSetWindowPos(win, g.x(), g.y());
-                        glfwSetWindowSize(win, g.width(), g.height());
-                        glfwShowWindow(win);
-                    }
+                if (g != null && g.maximized()) {
+                    // Place inside the exact same monitor before showing & maximizing so multi-monitor stays consistent
+                    glfwSetWindowPos(win, g.x() + 40, g.y() + 40);
+                    glfwShowWindow(win);
+                    glfwMaximizeWindow(win);
+                } else if (g != null) {
+                    glfwSetWindowPos(win, g.x(), g.y());
+                    glfwSetWindowSize(win, g.width(), g.height());
+                    glfwShowWindow(win);
                 } else {
                     glfwShowWindow(win);
                 }
+                // Drain OS resize/maximize events immediately so Minecraft's Window framebuffer callbacks fire right away
+                glfwPollEvents();
+                updateFramebufferDimensions();
                 glfwFocusWindow(win);
             } catch (Throwable t) {
                 LOGGER.warn("Error revealing Minecraft window: {}", t.toString());
@@ -614,7 +614,8 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
             drawUiBatch(glyphVertsBuf, count * 6);
         }
 
-        String statusText = cachedStatusText;
+        WindowsAwtSplashWindow.StartupSnapshot snap = cachedSnapshot;
+        String statusText = snap != null ? snap.statusText() : "INITIALIZING MOD LOADER";
         if (!statusText.isEmpty()) {
             int len = Math.min(statusText.length(), 64);
             float subW = 0f;
@@ -637,8 +638,11 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
             drawUiBatch(glyphVertsBuf, len * 6);
         }
 
-        float target = Math.min(0.95f, 1.0f - (float) Math.exp(-timeSec * 0.08f));
-        smoothProgress += (target - smoothProgress) * Math.min(1.0f, dt * 3.0f);
+        float realProg = snap != null ? snap.progress() : -1.0f;
+        float target = realProg >= 0.0f
+                ? Math.max(0.05f, Math.min(0.99f, realProg))
+                : Math.min(0.95f, 1.0f - (float) Math.exp(-timeSec * 0.06f));
+        smoothProgress += (target - smoothProgress) * Math.min(1.0f, dt * 3.5f);
         float barH = 2.5f;
         float barY = fbHeight - barH - 18f;
         float barMargin = fbWidth * 0.14f;
@@ -653,22 +657,62 @@ public class FibEarlyWindowProvider implements ImmediateWindowProvider {
         glfwSwapBuffers(window);
     }
 
-    private String readSafeStartupMessage() {
+    /**
+     * Reads live Forge 47.x progress meters and newest startup log messages directly from
+     * StartupNotificationManager (thread-safe snapshot; newest bar & newest message are at index 0).
+     */
+    private WindowsAwtSplashWindow.StartupSnapshot readLiveStartupSnapshot() {
+        String statusText = null;
+        float progress = -1.0f;
         try {
-            List<StartupNotificationManager.AgeMessage> messages = StartupNotificationManager.getMessages();
-            if (messages != null && !messages.isEmpty()) {
-                StartupNotificationManager.AgeMessage latest = messages.get(messages.size() - 1);
-                if (latest != null && latest.message() != null) {
-                    String text = latest.message().getText();
-                    if (text != null && !text.isBlank()) {
-                        return text.trim().toUpperCase();
+            List<ProgressMeter> meters = StartupNotificationManager.getCurrentProgress();
+            if (meters != null && !meters.isEmpty()) {
+                ProgressMeter active = meters.get(0);
+                if (active != null) {
+                    int steps = active.steps();
+                    int current = active.current();
+                    if (steps > 0) {
+                        float raw = active.progress();
+                        if (!Float.isNaN(raw) && !Float.isInfinite(raw)) {
+                            progress = Math.max(0.0f, Math.min(1.0f, raw));
+                        }
+                    }
+                    Message lbl = active.label();
+                    String lblText = lbl != null ? lbl.getText() : null;
+                    if (lblText == null || lblText.isBlank()) {
+                        lblText = active.name();
+                    }
+                    if (lblText != null && !lblText.isBlank() && !"EARLY".equalsIgnoreCase(lblText.trim())) {
+                        statusText = steps > 0
+                                ? lblText.trim().toUpperCase() + " (" + current + "/" + steps + ")"
+                                : lblText.trim().toUpperCase();
                     }
                 }
             }
-            return "INITIALIZING MOD LOADER";
         } catch (Throwable ignored) {
-            return "INITIALIZING MOD LOADER";
         }
+
+        if (statusText == null) {
+            try {
+                // StartupNotificationManager.getMessages() is sorted newest-first (index 0)
+                List<StartupNotificationManager.AgeMessage> messages = StartupNotificationManager.getMessages();
+                if (messages != null && !messages.isEmpty()) {
+                    StartupNotificationManager.AgeMessage newest = messages.get(0);
+                    if (newest != null && newest.message() != null) {
+                        String text = newest.message().getText();
+                        if (text != null && !text.isBlank()) {
+                            statusText = text.trim().toUpperCase();
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+
+        if (statusText == null || statusText.isBlank()) {
+            statusText = handoffRequested.get() ? "INITIALIZING MINECRAFT CLIENT" : "INITIALIZING MOD LOADER";
+        }
+        return new WindowsAwtSplashWindow.StartupSnapshot(statusText, progress);
     }
 
     private void drawUiBatch(FloatBuffer verts, int vertexCount) {

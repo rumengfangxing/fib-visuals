@@ -21,6 +21,8 @@ import java.awt.Insets;
 import java.awt.Point;
 import java.awt.RenderingHints;
 import java.awt.Toolkit;
+import java.awt.event.ComponentAdapter;
+import java.awt.event.ComponentEvent;
 import java.awt.event.WindowAdapter;
 import java.awt.event.WindowEvent;
 import java.awt.font.TextAttribute;
@@ -52,13 +54,14 @@ import java.util.zip.ZipFile;
  * Opening sequence:
  * 1. Black screen + official vanilla MOJANG STUDIOS texture (loaded from Minecraft's own assets,
  *    assembled from its 2x1 stacked 512x512 layout into the 4:1 horizontal white logo, fade in -> hold -> fade out).
- * 2. Cross-dissolve into FIB dark film-grain backdrop + crimson scramble/decrypt typography.
+ * 2. Cross-dissolve into FIB dark film-grain backdrop + crimson scramble/decrypt typography + live FML progress feed.
  */
 final class WindowsAwtSplashWindow {
     private static final Logger LOGGER = LoggerFactory.getLogger("fibvisuals/early");
     private static final String MOJANG_LOGO_ENTRY = "assets/minecraft/textures/gui/title/mojangstudios.png";
 
     record WindowGeometry(int x, int y, int width, int height, boolean maximized) {}
+    record StartupSnapshot(String statusText, float progress) {}
 
     private static final Color BG_BLACK = Color.BLACK;
     private static final Color TEXT_WHITE = new Color(245, 242, 243);
@@ -74,7 +77,7 @@ final class WindowsAwtSplashWindow {
     private static final float FIB_FADE_IN_DUR = 0.45f;
 
     private final ScrambleAnimator animator;
-    private final Supplier<String> statusSupplier;
+    private final Supplier<StartupSnapshot> snapshotSupplier;
     private final AtomicBoolean running = new AtomicBoolean(true);
     private final long startNanos = System.nanoTime();
     private final BufferedImage[] grainTiles = new BufferedImage[8];
@@ -87,12 +90,22 @@ final class WindowsAwtSplashWindow {
     private boolean scrambleStarted = false;
     private float smoothProgress = 0.04f;
     private long lastFrameNanos = System.nanoTime();
+    private long lastSnapshotPollNanos = 0L;
+    private StartupSnapshot cachedSnapshot = new StartupSnapshot("INITIALIZING MOD LOADER", -1.0f);
+    private volatile WindowGeometry lastKnownGeometry;
 
-    WindowsAwtSplashWindow(int physicalWidth, int physicalHeight, Path gameDir, ScrambleAnimator animator, Supplier<String> statusSupplier) {
+    WindowsAwtSplashWindow(
+            int physicalWidth,
+            int physicalHeight,
+            Path gameDir,
+            ScrambleAnimator animator,
+            Supplier<StartupSnapshot> snapshotSupplier
+    ) {
         this.animator = animator;
-        this.statusSupplier = statusSupplier;
+        this.snapshotSupplier = snapshotSupplier;
         this.fontFamily = pickBoldSansFamily();
         this.mojangLogo = loadVanillaMojangLogo(gameDir);
+        this.lastKnownGeometry = new WindowGeometry(100, 100, Math.max(320, physicalWidth), Math.max(200, physicalHeight), false);
         buildGrainTiles();
         createAndShow(physicalWidth, physicalHeight);
     }
@@ -294,6 +307,19 @@ final class WindowsAwtSplashWindow {
                     System.exit(0);
                 }
             });
+            // Continuously track user moves, resizes, and maximize toggles so geometry is never lost on handoff
+            frame.addComponentListener(new ComponentAdapter() {
+                @Override
+                public void componentMoved(ComponentEvent e) {
+                    captureGeometryNow();
+                }
+
+                @Override
+                public void componentResized(ComponentEvent e) {
+                    captureGeometryNow();
+                }
+            });
+            frame.addWindowStateListener(e -> captureGeometryNow());
 
             canvas = new Canvas();
             canvas.setPreferredSize(new Dimension(logicalW, logicalH));
@@ -308,6 +334,7 @@ final class WindowsAwtSplashWindow {
             frame.setLocation(fx, fy);
             frame.setVisible(true);
             canvas.createBufferStrategy(2);
+            captureGeometryNow();
         };
 
         try {
@@ -332,6 +359,14 @@ final class WindowsAwtSplashWindow {
         while (running.get()) {
             long frameStart = System.nanoTime();
             try {
+                // Poll live FML progress directly on the paint thread so Stage 1 never freezes after setupMinecraftWindow()
+                if (frameStart - lastSnapshotPollNanos >= 120_000_000L) {
+                    lastSnapshotPollNanos = frameStart;
+                    StartupSnapshot snap = snapshotSupplier.get();
+                    if (snap != null) {
+                        cachedSnapshot = snap;
+                    }
+                }
                 renderOnce(frameStart);
             } catch (Throwable ignored) {
                 if (!running.get()) break;
@@ -478,22 +513,44 @@ final class WindowsAwtSplashWindow {
             }
         }
 
-        // 3. Subtitle readout
-        String status = statusSupplier.get();
+        // 3. Live FML subtitle readout + subtle active pulse dot so Stage 1 never looks frozen
+        StartupSnapshot snap = cachedSnapshot;
+        String status = snap != null ? snap.statusText() : "INITIALIZING MOD LOADER";
         if (status != null && !status.isEmpty()) {
+            int dotCount = ((int) (fibSec * 2.2f)) % 4;
+            String dots = switch (dotCount) {
+                case 1 -> ".";
+                case 2 -> "..";
+                case 3 -> "...";
+                default -> "";
+            };
             String trimmed = status.length() > 64 ? status.substring(0, 64) + "..." : status;
+            String displayLine = trimmed + dots;
             Font subFont = new Font(fontFamily, Font.PLAIN, 13);
             g.setFont(subFont);
             FontMetrics sfm = g.getFontMetrics(subFont);
             int sw = sfm.stringWidth(trimmed);
+            int tx = (w - sw) / 2;
+            int ty = h - 32;
+
+            // Small pulsing crimson activity LED to the left of status text
+            float ledPulse = 0.45f + 0.55f * (float) (0.5 + 0.5 * Math.sin(fibSec * 4.2));
+            g.setColor(new Color(TEXT_RED.getRed(), TEXT_RED.getGreen(), TEXT_RED.getBlue(),
+                    clampByte(Math.round(ledPulse * fibAlpha * 230f))));
+            g.fillOval(tx - 12, ty - 7, 5, 5);
+
             g.setColor(new Color(TEXT_SUB.getRed(), TEXT_SUB.getGreen(), TEXT_SUB.getBlue(),
                     clampByte(Math.round(TEXT_SUB.getAlpha() * fibAlpha))));
-            g.drawString(trimmed, (w - sw) / 2, h - 32);
+            g.drawString(displayLine, tx, ty);
         }
 
-        // 4. Smooth crimson hairline progress bar
-        float target = Math.min(0.96f, 1.0f - (float) Math.exp(-fibSec * 0.065f));
-        smoothProgress += (target - smoothProgress) * Math.min(1.0f, dt * 3.0f);
+        // 4. Smooth crimson hairline progress bar (tracks real ProgressMeter when available + subtle scanner pulse)
+        float realProg = snap != null ? snap.progress() : -1.0f;
+        float target = realProg >= 0.0f
+                ? Math.max(0.05f, Math.min(0.99f, realProg))
+                : Math.min(0.92f, 1.0f - (float) Math.exp(-fibSec * 0.045f));
+        smoothProgress += (target - smoothProgress) * Math.min(1.0f, dt * 4.5f);
+
         int barMargin = Math.round(w * 0.14f);
         int barW = Math.max(40, w - barMargin * 2);
         int barH = 3;
@@ -501,9 +558,22 @@ final class WindowsAwtSplashWindow {
         g.setColor(new Color(BAR_TRACK.getRed(), BAR_TRACK.getGreen(), BAR_TRACK.getBlue(),
                 clampByte(Math.round(BAR_TRACK.getAlpha() * fibAlpha))));
         g.fillRect(barMargin, barY, barW, barH);
+
+        int fillW = Math.max(4, Math.round(barW * smoothProgress));
         g.setColor(new Color(BAR_FILL.getRed(), BAR_FILL.getGreen(), BAR_FILL.getBlue(),
                 clampByte(Math.round(BAR_FILL.getAlpha() * fibAlpha))));
-        g.fillRect(barMargin, barY, Math.round(barW * smoothProgress), barH);
+        g.fillRect(barMargin, barY, fillW, barH);
+
+        // Subtle live scanner highlight gliding across the bar so long mod-init stretches stay visibly alive
+        float sweep = (fibSec * 0.42f) % 1.0f;
+        int sweepW = Math.max(24, Math.round(barW * 0.14f));
+        int sweepX = barMargin + Math.round((barW - sweepW) * sweep);
+        g.setPaint(new GradientPaint(
+                sweepX, barY, new Color(255, 110, 110, 0),
+                sweepX + sweepW * 0.5f, barY, new Color(255, 165, 165, clampByte(Math.round(140 * fibAlpha))),
+                true
+        ));
+        g.fillRect(sweepX, barY, sweepW, barH);
 
         // Smooth dissolve from black during first 0.45s of FIB phase
         if (fibAlpha < 0.995f) {
@@ -553,15 +623,18 @@ final class WindowsAwtSplashWindow {
         g.drawString(text, (w - fm.stringWidth(text)) / 2, (h - fm.getHeight()) / 2 + fm.getAscent());
     }
 
-    /**
-     * Returns the exact physical screen-pixel geometry and maximized state of the AWT splash window,
-     * accounting for Windows HiDPI display scaling so GLFW matches 1:1 on handoff.
-     */
-    WindowGeometry getWindowGeometry() {
+    private void captureGeometryNow() {
+        WindowGeometry computed = queryLiveGeometry();
+        if (computed != null) {
+            lastKnownGeometry = computed;
+        }
+    }
+
+    private WindowGeometry queryLiveGeometry() {
         Frame f = this.frame;
         Canvas c = this.canvas;
         if (f == null || !f.isDisplayable()) {
-            return new WindowGeometry(100, 100, 854, 480, false);
+            return null;
         }
         try {
             boolean maximized = (f.getExtendedState() & Frame.MAXIMIZED_BOTH) == Frame.MAXIMIZED_BOTH;
@@ -581,12 +654,14 @@ final class WindowsAwtSplashWindow {
                 loc = c.getLocationOnScreen();
                 logicalW = Math.max(320, c.getWidth());
                 logicalH = Math.max(200, c.getHeight());
-            } else {
+            } else if (f.isShowing()) {
                 Point fl = f.getLocationOnScreen();
                 Insets ins = f.getInsets();
                 loc = new Point(fl.x + ins.left, fl.y + ins.top);
                 logicalW = Math.max(320, f.getWidth() - ins.left - ins.right);
                 logicalH = Math.max(200, f.getHeight() - ins.top - ins.bottom);
+            } else {
+                return null;
             }
 
             int px = (int) Math.round(loc.x * sx);
@@ -595,14 +670,28 @@ final class WindowsAwtSplashWindow {
             int ph = Math.max(200, (int) Math.round(logicalH * sy));
             return new WindowGeometry(px, py, pw, ph, maximized);
         } catch (Throwable ignored) {
-            return new WindowGeometry(100, 100, 854, 480, false);
+            return null;
         }
+    }
+
+    /**
+     * Returns the exact physical screen-pixel geometry and maximized state of the AWT splash window,
+     * falling back to the last continuously captured geometry so maximized state is never lost.
+     */
+    WindowGeometry getWindowGeometry() {
+        WindowGeometry live = queryLiveGeometry();
+        if (live != null) {
+            lastKnownGeometry = live;
+            return live;
+        }
+        return lastKnownGeometry;
     }
 
     void close() {
         if (!running.compareAndSet(true, false)) {
             return;
         }
+        captureGeometryNow();
         Thread t = this.paintThread;
         if (t != null) {
             t.interrupt();
