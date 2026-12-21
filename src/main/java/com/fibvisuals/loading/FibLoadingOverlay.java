@@ -2,6 +2,7 @@ package com.fibvisuals.loading;
 
 import com.fibvisuals.scene.MenuPlayerRenderer;
 import com.fibvisuals.theme.FibThemeConfig;
+import com.fibvisuals.theme.TitleLogoRenderer;
 import com.fibvisuals.theme.WallpaperRenderer;
 import com.mojang.blaze3d.systems.RenderSystem;
 import net.minecraft.Util;
@@ -278,22 +279,36 @@ public class FibLoadingOverlay extends LoadingOverlay {
         int white = WallpaperRenderer.withAlpha(0xFFF4F1F2, overlayAlpha);
         int muted = WallpaperRenderer.withAlpha(0xFFD0C8CC, overlayAlpha * 0.92f);
 
-        // Center brand wordmark
-        String title = theme.getBrandTitle();
-        float titleScale = Math.max(1.5f, Math.min(2.6f, w / 340.0f));
-        int titleY = (int) (h * 0.40f);
-        g.pose().pushPose();
-        g.pose().translate(w / 2.0f, titleY, 0.0f);
-        g.pose().scale(titleScale, titleScale, 1.0f);
-        int tw = font.width(title);
-        g.drawString(font, title, -tw / 2, 0, white, true);
-        g.pose().popPose();
+        // Center graphical title logo (falls back to text wordmark if texture missing)
+        TitleLogoRenderer logo = TitleLogoRenderer.get();
+        if (logo.ensureLoaded(fibMc)) {
+            float aspect = logo.getAspectRatio();
+            float logoW = Math.max(160.0f, Math.min(340.0f, w * 0.44f));
+            float logoH = logoW / aspect;
+            float maxLogoH = h * 0.30f;
+            if (logoH > maxLogoH) {
+                logoH = maxLogoH;
+                logoW = logoH * aspect;
+            }
+            float logoX = (w - logoW) * 0.5f;
+            float logoY = h * 0.38f - logoH * 0.5f;
+            logo.draw(g, fibMc, logoX, logoY, logoW, logoH, overlayAlpha);
+        } else {
+            String title = theme.getBrandTitle();
+            float titleScale = Math.max(1.5f, Math.min(2.6f, w / 340.0f));
+            int titleY = (int) (h * 0.40f);
+            g.pose().pushPose();
+            g.pose().translate(w / 2.0f, titleY, 0.0f);
+            g.pose().scale(titleScale, titleScale, 1.0f);
+            int tw = font.width(title);
+            g.drawString(font, title, -tw / 2, 0, white, true);
+            g.pose().popPose();
 
-        // Subtitle
-        String subtitle = theme.getBrandSubtitle();
-        int subY = titleY + (int) (13 * titleScale);
-        int subW = font.width(subtitle);
-        g.drawString(font, subtitle, (w - subW) / 2, subY, accent, true);
+            String subtitle = theme.getBrandSubtitle();
+            int subY = titleY + (int) (13 * titleScale);
+            int subW = font.width(subtitle);
+            g.drawString(font, subtitle, (w - subW) / 2, subY, accent, true);
+        }
 
         // Hairline progress bar
         int barW = Math.min(360, (int) (w * 0.62f));

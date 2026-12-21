@@ -3,6 +3,7 @@ package com.fibvisuals.menu;
 import com.fibvisuals.client.ClientVisualHooks;
 import com.fibvisuals.scene.MenuSceneRenderer;
 import com.fibvisuals.theme.FibThemeConfig;
+import com.fibvisuals.theme.TitleLogoRenderer;
 import com.fibvisuals.theme.WallpaperRenderer;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
@@ -34,6 +35,9 @@ public class FibTitleScreen extends Screen {
     private int headerY;
     private float titleScale;
     private int subY;
+    private boolean useGraphicLogo;
+    private float logoDrawW;
+    private float logoDrawH;
 
     private int noticeToggleX, noticeToggleY, noticeToggleW, noticeToggleH;
     private boolean canShowNoticesPanel;
@@ -126,19 +130,36 @@ public class FibTitleScreen extends Screen {
             dlcBarMaxX = classicToggleX - 10;
         }
 
-        // Header wordmark (clamped against both height AND top-right notices button)
-        headerY = Math.max(12, Math.min(44, Math.round(height * 0.095f)));
-        int brandRawW = Math.max(1, font.width(theme.getBrandTitle()));
-        int maxTitleW = Math.max(90, noticeToggleX - marginX - 14);
-        float scaleByWidth = width / 420.0f;
-        float scaleByHeight = Math.max(1.0f, height / 195.0f);
-        float scaleBySpace = maxTitleW / (float) brandRawW;
-        titleScale = Math.max(0.95f, Math.min(2.05f, Math.min(scaleByWidth, Math.min(scaleByHeight, scaleBySpace))));
-        subY = headerY + Math.round(11 * titleScale) + 3;
+        // Header graphic logo (or fallback text wordmark), clamped against top-right notices button
+        headerY = Math.max(10, Math.min(34, Math.round(height * 0.065f)));
+        int maxTitleW = Math.max(90, noticeToggleX - marginX - 18);
+        TitleLogoRenderer logo = TitleLogoRenderer.get();
+        useGraphicLogo = logo.ensureLoaded(minecraft);
+        int headerBottom;
+        if (useGraphicLogo) {
+            float aspect = logo.getAspectRatio();
+            float desiredW = Math.min(215.0f, Math.max(124.0f, width * 0.33f));
+            logoDrawW = Math.min(desiredW, (float) maxTitleW);
+            logoDrawH = logoDrawW / aspect;
+            float maxLogoH = Math.min(72.0f, height * 0.24f);
+            if (logoDrawH > maxLogoH) {
+                logoDrawH = maxLogoH;
+                logoDrawW = logoDrawH * aspect;
+            }
+            subY = headerY + Math.round(logoDrawH) + 5;
+            headerBottom = subY + 8;
+        } else {
+            int brandRawW = Math.max(1, font.width(theme.getBrandTitle()));
+            float scaleByWidth = width / 420.0f;
+            float scaleByHeight = Math.max(1.0f, height / 195.0f);
+            float scaleBySpace = maxTitleW / (float) brandRawW;
+            titleScale = Math.max(0.95f, Math.min(2.05f, Math.min(scaleByWidth, Math.min(scaleByHeight, scaleBySpace))));
+            subY = headerY + Math.round(11 * titleScale) + 3;
+            headerBottom = subY + 10;
+        }
 
         // Left navigation buttons: strictly bounded between headerBottom and bottom footer
         int btnW = Math.max(118, Math.min(178, Math.round(width * 0.34f)));
-        int headerBottom = subY + 10;
         int footerTopLimit = height - Math.max(FOOTER_PADDING, classicToggleH + footerBottomPad + 10);
         int availH = Math.max(76, footerTopLimit - headerBottom);
         int count = Math.max(1, navButtons.size());
@@ -187,21 +208,26 @@ public class FibTitleScreen extends Screen {
 
         Font font = this.font;
 
-        // Brand wordmark
-        g.pose().pushPose();
-        g.pose().translate(marginX, headerY, 0.0f);
-        g.pose().scale(titleScale, titleScale, 1.0f);
-        g.drawString(font, theme.getBrandTitle(), 0, 0, 0xFFF5F2F3, false);
-        g.pose().popPose();
+        // Brand graphic logo (or fallback text wordmark)
+        if (useGraphicLogo && TitleLogoRenderer.get().draw(g, minecraft, marginX, headerY, logoDrawW, logoDrawH, 1.0f)) {
+            int accentLineW = Math.max(22, Math.min(42, Math.round(logoDrawW * 0.22f)));
+            g.fill(marginX + 2, subY - 2, marginX + 2 + accentLineW, subY, accent);
+        } else {
+            g.pose().pushPose();
+            g.pose().translate(marginX, headerY, 0.0f);
+            g.pose().scale(titleScale, titleScale, 1.0f);
+            g.drawString(font, theme.getBrandTitle(), 0, 0, 0xFFF5F2F3, false);
+            g.pose().popPose();
 
-        int accentLineW = Math.max(18, Math.min(28, Math.round(width * 0.05f)));
-        g.fill(marginX, subY - 2, marginX + accentLineW, subY, accent);
-        String subtitle = theme.getBrandSubtitle();
-        int subMaxW = Math.max(60, noticeToggleX - (marginX + accentLineW + 6) - 8);
-        if (font.width(subtitle) > subMaxW) {
-            subtitle = font.plainSubstrByWidth(subtitle, Math.max(20, subMaxW - 8)) + "..";
+            int accentLineW = Math.max(18, Math.min(28, Math.round(width * 0.05f)));
+            g.fill(marginX, subY - 2, marginX + accentLineW, subY, accent);
+            String subtitle = theme.getBrandSubtitle();
+            int subMaxW = Math.max(60, noticeToggleX - (marginX + accentLineW + 6) - 8);
+            if (font.width(subtitle) > subMaxW) {
+                subtitle = font.plainSubstrByWidth(subtitle, Math.max(20, subMaxW - 8)) + "..";
+            }
+            g.drawString(font, subtitle, marginX + accentLineW + 6, subY - 5, accent, false);
         }
-        g.drawString(font, subtitle, marginX + accentLineW + 6, subY - 5, accent, false);
 
         // Tactical left nav buttons
         for (NavButton btn : navButtons) {
