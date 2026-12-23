@@ -1,8 +1,14 @@
 package com.fibvisuals.scene;
 
 import com.fibvisuals.FibVisuals;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import com.mojang.authlib.GameProfile;
 import com.mojang.authlib.minecraft.MinecraftProfileTexture;
+import com.mojang.blaze3d.platform.NativeImage;
+import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.VertexConsumer;
 import com.mojang.math.Axis;
@@ -19,6 +25,8 @@ import net.minecraft.client.model.geom.builders.PartDefinition;
 import net.minecraft.client.player.AbstractClientPlayer;
 import net.minecraft.client.renderer.MultiBufferSource;
 import net.minecraft.client.renderer.RenderType;
+import net.minecraft.Util;
+import net.minecraft.client.renderer.texture.DynamicTexture;
 import net.minecraft.client.renderer.texture.OverlayTexture;
 import net.minecraft.client.resources.DefaultPlayerSkin;
 import net.minecraft.client.resources.model.BakedModel;
@@ -36,11 +44,22 @@ import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemDisplayContext;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import net.minecraftforge.fml.loading.FMLPaths;
 
+import javax.annotation.Nullable;
+import java.io.ByteArrayInputStream;
+import java.io.InputStream;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Base64;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -58,10 +77,22 @@ import java.util.UUID;
  */
 public final class MenuPlayerRenderer {
     private record SkinData(ResourceLocation location, boolean slim) {}
-    private static volatile boolean skinPreloadRequested = false;
+    private static final int MAX_SKIN_FETCH_ATTEMPTS = 3;
+    private static final long SKIN_RETRY_DELAY_NANOS = 15_000_000_000L;
+    private static final int HTTP_CONNECT_TIMEOUT_MS = 6000;
+    private static final int HTTP_READ_TIMEOUT_MS = 7000;
+
+    private static volatile boolean localSkinChecked = false;
+    private static volatile boolean manualOverrideActive = false;
+    private static volatile boolean loadedFromDiskCache = false;
+    private static volatile boolean skinManagerRequested = false;
+    private static volatile boolean skinFetchInFlight = false;
     private static volatile int skinPreloadAttempts = 0;
+    private static volatile long nextSkinRetryNanos = 0L;
     private static volatile boolean customSkinLoaded = false;
     private static volatile SkinData cachedSkin;
+    @Nullable
+    private static volatile ResourceLocation registeredDynamicSkinLoc;
 
     // Hero scale multiplier so TaCZ pistols read crisply in 3D menu close-up
     private static final float TACZ_HERO_GUN_SCALE = 1.48f;
@@ -232,38 +263,344 @@ public final class MenuPlayerRenderer {
     private static void ensureSkinRequested(Minecraft mc) {
         if (mc == null) return;
         GameProfile profile = mc.getUser() != null ? mc.getUser().getGameProfile() : null;
+        UUID safeUuid = (profile != null && profile.getId() != null)
+                ? profile.getId()
+                : UUIDUtil.createOfflinePlayerUUID(profile != null && profile.getName() != null ? profile.getName() : "Player");
+
         if (cachedSkin == null) {
-            UUID safeUuid = (profile != null && profile.getId() != null)
-                    ? profile.getId()
-                    : UUIDUtil.createOfflinePlayerUUID(profile != null && profile.getName() != null ? profile.getName() : "Player");
             cachedSkin = new SkinData(
                     DefaultPlayerSkin.getDefaultSkin(safeUuid),
                     "slim".equals(DefaultPlayerSkin.getSkinModelName(safeUuid))
             );
         }
 
-        if (skinPreloadRequested || skinPreloadAttempts >= 3) return;
-        if (profile == null || profile.getId() == null || mc.getSkinManager() == null) {
+        // Layer 0: Manual local override (config/fibvisuals/player_skin[_slim].png) & persistent UUID disk cache
+        if (!localSkinChecked) {
+            localSkinChecked = true;
+            tryLoadLocalOrCachedSkin(mc, safeUuid);
+        }
+        if (manualOverrideActive) {
             return;
         }
 
-        skinPreloadRequested = true;
-        skinPreloadAttempts++;
-        try {
-            FibVisuals.LOGGER.info("Preloading local player skin for {} (uuid={})", profile.getName(), profile.getId());
-            mc.getSkinManager().registerSkins(profile, (type, loc, tex) -> {
-                if (type == MinecraftProfileTexture.Type.SKIN && loc != null) {
-                    String modelMeta = tex != null ? tex.getMetadata("model") : null;
-                    boolean slim = "slim".equals(modelMeta);
-                    cachedSkin = new SkinData(loc, slim);
-                    customSkinLoaded = true;
-                    FibVisuals.LOGGER.info("Local player skin ready for 3D menu: {} (slim={})", loc, slim);
-                }
-            }, true);
-        } catch (Throwable t) {
-            skinPreloadRequested = false;
-            FibVisuals.LOGGER.warn("Early player skin preload attempt {} failed: {}", skinPreloadAttempts, t.toString());
+        if (profile == null || profile.getId() == null) {
+            return;
         }
+
+        // Layer 1: Standard Minecraft SkinManager / CustomSkinLoader callback (also mirrors to disk cache on success)
+        if (!skinManagerRequested && mc.getSkinManager() != null) {
+            skinManagerRequested = true;
+            try {
+                FibVisuals.LOGGER.info("Preloading local player skin for {} (uuid={})", profile.getName(), profile.getId());
+                final UUID profileUuid = profile.getId();
+                mc.getSkinManager().registerSkins(profile, (type, loc, tex) -> {
+                    if (type == MinecraftProfileTexture.Type.SKIN && loc != null && !manualOverrideActive) {
+                        String modelMeta = tex != null ? tex.getMetadata("model") : null;
+                        boolean slim = "slim".equals(modelMeta);
+                        cachedSkin = new SkinData(loc, slim);
+                        customSkinLoaded = true;
+                        FibVisuals.LOGGER.info("Local player skin ready for 3D menu via SkinManager: {} (slim={})", loc, slim);
+                        if (tex != null && tex.getUrl() != null && !tex.getUrl().isBlank()) {
+                            cacheSkinUrlAsync(profileUuid, tex.getUrl(), slim);
+                        }
+                    }
+                }, true);
+            } catch (Throwable t) {
+                FibVisuals.LOGGER.warn("SkinManager preload failed for {}: {}", profile.getName(), t.toString());
+            }
+        }
+
+        // Layer 2 & 3: Retryable async direct UUID lookup on Mojang SessionServer (bypasses api.mojang.com 429)
+        long nowNanos = System.nanoTime();
+        boolean needsFetch = !customSkinLoaded
+                && skinPreloadAttempts < MAX_SKIN_FETCH_ATTEMPTS
+                && nowNanos >= nextSkinRetryNanos;
+        boolean needsSilentCacheRefresh = loadedFromDiskCache && skinPreloadAttempts == 0;
+        if (!skinFetchInFlight && (needsFetch || needsSilentCacheRefresh)) {
+            skinFetchInFlight = true;
+            int attempt = ++skinPreloadAttempts;
+            final UUID profileUuid = profile.getId();
+            final String profileName = profile.getName();
+            Util.backgroundExecutor().execute(() -> fetchSessionServerSkinAsync(mc, profileUuid, profileName, attempt));
+        }
+    }
+
+    private static Path getFibVisualsConfigDir(Minecraft mc) {
+        try {
+            return FMLPaths.CONFIGDIR.get().resolve("fibvisuals");
+        } catch (Throwable ignored) {
+            return mc.gameDirectory.toPath().resolve("config").resolve("fibvisuals");
+        }
+    }
+
+    private static Path getSkinCacheDir(Minecraft mc) {
+        return getFibVisualsConfigDir(mc).resolve("player_skin_cache");
+    }
+
+    private static void tryLoadLocalOrCachedSkin(Minecraft mc, UUID uuid) {
+        try {
+            Path configDir = getFibVisualsConfigDir(mc);
+            Path manualSlim = configDir.resolve("player_skin_slim.png");
+            Path manualDefault = configDir.resolve("player_skin.png");
+            if (Files.isRegularFile(manualSlim)) {
+                byte[] bytes = Files.readAllBytes(manualSlim);
+                if (isPngBytes(bytes)) {
+                    manualOverrideActive = true;
+                    applyDynamicSkin(mc, bytes, true, "manual override (" + manualSlim.getFileName() + ")");
+                    return;
+                }
+            }
+            if (Files.isRegularFile(manualDefault)) {
+                byte[] bytes = Files.readAllBytes(manualDefault);
+                if (isPngBytes(bytes)) {
+                    Boolean metaSlim = readSlimMeta(configDir.resolve("player_skin.meta"));
+                    boolean slim = metaSlim != null ? metaSlim : detectSlimFromPngBytes(bytes);
+                    manualOverrideActive = true;
+                    applyDynamicSkin(mc, bytes, slim, "manual override (" + manualDefault.getFileName() + ")");
+                    return;
+                }
+            }
+
+            String uuidKey = uuid.toString().replace("-", "");
+            Path cacheDir = getSkinCacheDir(mc);
+            Path cachedPng = cacheDir.resolve(uuidKey + ".png");
+            if (Files.isRegularFile(cachedPng)) {
+                byte[] bytes = Files.readAllBytes(cachedPng);
+                if (isPngBytes(bytes)) {
+                    Boolean metaSlim = readSlimMeta(cacheDir.resolve(uuidKey + ".meta"));
+                    boolean slim = metaSlim != null ? metaSlim : detectSlimFromPngBytes(bytes);
+                    loadedFromDiskCache = true;
+                    applyDynamicSkin(mc, bytes, slim, "local disk cache");
+                }
+            }
+        } catch (Throwable t) {
+            FibVisuals.LOGGER.warn("Failed reading local/cached player skin: {}", t.toString());
+        }
+    }
+
+    private static void fetchSessionServerSkinAsync(Minecraft mc, UUID uuid, String playerName, int attempt) {
+        try {
+            String uuidNoDashes = uuid.toString().replace("-", "");
+            String profileUrl = "https://sessionserver.mojang.com/session/minecraft/profile/" + uuidNoDashes;
+            byte[] profileBytes = httpGetBytes(profileUrl, "application/json");
+            if (profileBytes == null || profileBytes.length == 0) {
+                FibVisuals.LOGGER.info("Mojang SessionServer returned no profile for {} (attempt {}/{})",
+                        playerName, attempt, MAX_SKIN_FETCH_ATTEMPTS);
+                return;
+            }
+
+            String profileJson = new String(profileBytes, StandardCharsets.UTF_8);
+            JsonObject root = JsonParser.parseString(profileJson).getAsJsonObject();
+            JsonArray properties = root.getAsJsonArray("properties");
+            if (properties == null) {
+                return;
+            }
+
+            String texturesBase64 = null;
+            for (JsonElement elem : properties) {
+                if (!elem.isJsonObject()) continue;
+                JsonObject prop = elem.getAsJsonObject();
+                if (prop.has("name") && "textures".equals(prop.get("name").getAsString()) && prop.has("value")) {
+                    texturesBase64 = prop.get("value").getAsString();
+                    break;
+                }
+            }
+            if (texturesBase64 == null || texturesBase64.isBlank()) {
+                return;
+            }
+
+            String decoded = new String(Base64.getMimeDecoder().decode(texturesBase64), StandardCharsets.UTF_8);
+            JsonObject texRoot = JsonParser.parseString(decoded).getAsJsonObject();
+            JsonObject textures = texRoot.getAsJsonObject("textures");
+            if (textures == null || !textures.has("SKIN")) {
+                return;
+            }
+            JsonObject skinObj = textures.getAsJsonObject("SKIN");
+            if (skinObj == null || !skinObj.has("url")) {
+                return;
+            }
+
+            String skinUrl = skinObj.get("url").getAsString();
+            boolean slim = false;
+            if (skinObj.has("metadata") && skinObj.get("metadata").isJsonObject()) {
+                JsonObject meta = skinObj.getAsJsonObject("metadata");
+                if (meta.has("model")) {
+                    slim = "slim".equalsIgnoreCase(meta.get("model").getAsString());
+                }
+            }
+
+            byte[] pngBytes = httpGetBytes(skinUrl, "image/png");
+            if (!isPngBytes(pngBytes)) {
+                FibVisuals.LOGGER.warn("SessionServer skin URL did not return a valid PNG (attempt {}/{})",
+                        attempt, MAX_SKIN_FETCH_ATTEMPTS);
+                return;
+            }
+
+            writeSkinCache(mc, uuid, pngBytes, slim);
+            if (!manualOverrideActive) {
+                applyDynamicSkin(mc, pngBytes, slim, "Mojang SessionServer UUID lookup");
+            }
+        } catch (Throwable t) {
+            FibVisuals.LOGGER.warn("Direct SessionServer skin lookup attempt {}/{} failed for {}: {}",
+                    attempt, MAX_SKIN_FETCH_ATTEMPTS, playerName, t.toString());
+        } finally {
+            nextSkinRetryNanos = System.nanoTime() + SKIN_RETRY_DELAY_NANOS;
+            skinFetchInFlight = false;
+        }
+    }
+
+    private static void cacheSkinUrlAsync(UUID uuid, String skinUrl, boolean slim) {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc == null) return;
+        Util.backgroundExecutor().execute(() -> {
+            try {
+                byte[] pngBytes = httpGetBytes(skinUrl, "image/png");
+                if (isPngBytes(pngBytes)) {
+                    writeSkinCache(mc, uuid, pngBytes, slim);
+                }
+            } catch (Throwable ignored) {
+            }
+        });
+    }
+
+    private static void writeSkinCache(Minecraft mc, UUID uuid, byte[] pngBytes, boolean slim) {
+        try {
+            Path cacheDir = getSkinCacheDir(mc);
+            Files.createDirectories(cacheDir);
+            String uuidKey = uuid.toString().replace("-", "");
+            Files.write(cacheDir.resolve(uuidKey + ".png"), pngBytes);
+            Files.writeString(cacheDir.resolve(uuidKey + ".meta"), "slim=" + slim + "\n", StandardCharsets.UTF_8);
+        } catch (Throwable t) {
+            FibVisuals.LOGGER.warn("Could not write player skin cache: {}", t.toString());
+        }
+    }
+
+    private static void applyDynamicSkin(Minecraft mc, byte[] pngBytes, boolean slim, String sourceLabel) {
+        Runnable uploadTask = () -> {
+            if (manualOverrideActive && !sourceLabel.startsWith("manual override")) {
+                return;
+            }
+            NativeImage img = null;
+            try (ByteArrayInputStream bais = new ByteArrayInputStream(pngBytes)) {
+                img = normalizeSkinImage(NativeImage.read(bais));
+                DynamicTexture dynTex = new DynamicTexture(img);
+                img = null; // ownership transferred to DynamicTexture
+                ResourceLocation oldLoc = registeredDynamicSkinLoc;
+                ResourceLocation newLoc = mc.getTextureManager().register("fibvisuals_player_skin", dynTex);
+                registeredDynamicSkinLoc = newLoc;
+                cachedSkin = new SkinData(newLoc, slim);
+                customSkinLoaded = true;
+                if (oldLoc != null && !oldLoc.equals(newLoc)) {
+                    mc.getTextureManager().release(oldLoc);
+                }
+                FibVisuals.LOGGER.info("Local player skin ready for 3D menu via {}: {} (slim={})", sourceLabel, newLoc, slim);
+            } catch (Throwable t) {
+                if (img != null) {
+                    try { img.close(); } catch (Throwable ignored) {}
+                }
+                FibVisuals.LOGGER.warn("Failed uploading player skin from {}: {}", sourceLabel, t.toString());
+            }
+        };
+
+        if (RenderSystem.isOnRenderThread()) {
+            uploadTask.run();
+        } else {
+            mc.execute(uploadTask);
+        }
+    }
+
+    /**
+     * Converts legacy 64x32 skins into 64x64 layout so modern PlayerModel UVs render left limbs cleanly.
+     */
+    private static NativeImage normalizeSkinImage(NativeImage raw) {
+        if (raw.getWidth() != 64 || raw.getHeight() != 32) {
+            return raw;
+        }
+        NativeImage out = new NativeImage(64, 64, true);
+        for (int y = 0; y < 32; y++) {
+            for (int x = 0; x < 64; x++) {
+                out.setPixelRGBA(x, y, raw.getPixelRGBA(x, y));
+            }
+        }
+        out.fillRect(0, 32, 64, 32, 0);
+        // Copy right leg (0,16,16,16) -> left leg (16,48) and right arm (40,16,16,16) -> left arm (32,48)
+        out.copyRect(4, 16, 16, 32, 4, 4, true, false);
+        out.copyRect(8, 16, 16, 32, 4, 4, true, false);
+        out.copyRect(0, 20, 24, 32, 4, 12, true, false);
+        out.copyRect(4, 20, 16, 32, 4, 12, true, false);
+        out.copyRect(8, 20, 8, 32, 4, 12, true, false);
+        out.copyRect(12, 20, 16, 32, 4, 12, true, false);
+        out.copyRect(44, 16, -8, 32, 4, 4, true, false);
+        out.copyRect(48, 16, -8, 32, 4, 4, true, false);
+        out.copyRect(40, 20, 0, 32, 4, 12, true, false);
+        out.copyRect(44, 20, -8, 32, 4, 12, true, false);
+        out.copyRect(48, 20, -16, 32, 4, 12, true, false);
+        out.copyRect(52, 20, -8, 32, 4, 12, true, false);
+        raw.close();
+        return out;
+    }
+
+    @Nullable
+    private static byte[] httpGetBytes(String urlStr, String acceptHeader) throws Exception {
+        HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
+        conn.setRequestMethod("GET");
+        conn.setConnectTimeout(HTTP_CONNECT_TIMEOUT_MS);
+        conn.setReadTimeout(HTTP_READ_TIMEOUT_MS);
+        conn.setInstanceFollowRedirects(true);
+        conn.setRequestProperty("User-Agent", "FIB-Visuals/0.1.0 (Minecraft 1.20.1)");
+        conn.setRequestProperty("Accept", acceptHeader);
+        try {
+            int status = conn.getResponseCode();
+            if (status != HttpURLConnection.HTTP_OK) {
+                return null;
+            }
+            try (InputStream in = conn.getInputStream()) {
+                return in.readAllBytes();
+            }
+        } finally {
+            conn.disconnect();
+        }
+    }
+
+    private static boolean isPngBytes(@Nullable byte[] bytes) {
+        return bytes != null && bytes.length > 16
+                && (bytes[0] & 0xFF) == 0x89
+                && bytes[1] == 0x50
+                && bytes[2] == 0x4E
+                && bytes[3] == 0x47;
+    }
+
+    @Nullable
+    private static Boolean readSlimMeta(Path metaFile) {
+        try {
+            if (!Files.isRegularFile(metaFile)) return null;
+            String text = Files.readString(metaFile, StandardCharsets.UTF_8).trim().toLowerCase(Locale.ROOT);
+            if (text.contains("slim=true") || text.equals("slim")) return Boolean.TRUE;
+            if (text.contains("slim=false") || text.equals("classic") || text.equals("default")) return Boolean.FALSE;
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static boolean detectSlimFromPngBytes(byte[] pngBytes) {
+        try (ByteArrayInputStream bais = new ByteArrayInputStream(pngBytes);
+             NativeImage img = NativeImage.read(bais)) {
+            int w = img.getWidth();
+            int h = img.getHeight();
+            if (w >= 64 && h == w) {
+                int scale = w / 64;
+                int x1 = Math.min(w - 1, 54 * scale);
+                int x2 = Math.min(w - 1, 55 * scale);
+                int y1 = Math.min(h - 1, 20 * scale);
+                int y2 = Math.min(h - 1, 24 * scale);
+                int a1 = (img.getPixelRGBA(x1, y1) >>> 24) & 0xFF;
+                int a2 = (img.getPixelRGBA(x2, y1) >>> 24) & 0xFF;
+                int a3 = (img.getPixelRGBA(x1, y2) >>> 24) & 0xFF;
+                return a1 == 0 && a2 == 0 && a3 == 0;
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
     }
 
     /**
